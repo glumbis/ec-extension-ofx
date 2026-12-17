@@ -14,8 +14,11 @@
 //! to Angle. Position values (double type XY or XY absolute) map to Point (2D) or Point3 (3D),
 //! converted between buffer pixels and OFX canonical y-up coordinates for absolute ones. Every
 //! other 2D/3D value (Plain included) maps to one slider per component named `<id>_x`, `_y`,
-//! `_z`. Groups and pages become the `group` path; push buttons, bytes and secret numeric
-//! parameters are not exposed (the plug-in keeps their default).
+//! `_z`. Groups and pages become the `group` path; push buttons become Button parameters
+//! ([`Bindings::buttons`]); bytes and other secret parameters are not exposed (the plug-in
+//! keeps their default). Secret one-value numbers (Int, Double, Bool) are kept as hidden text
+//! holding the number, so a project saves them (Silhouette's `project_data_format`); empty
+//! text = the plug-in's default.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -325,8 +328,9 @@ pub enum Src {
     Flat { at: usize, n: usize },
     /// A point: `x, y` in buffer pixels (+ `z` when `with_z`) at `at`. `flip` converts to OFX
     /// canonical y-up positions (absolute XY positions); otherwise the value is plain layer
-    /// pixels (y down, unflipped).
-    Pos { at: usize, with_z: bool, flip: bool },
+    /// pixels (y down, unflipped). `centred`: the plug-in reads the value as it stores its
+    /// normalised default, in a centre-origin -1..1 y-up space (see [`map_params`]).
+    Pos { at: usize, with_z: bool, flip: bool, centred: bool },
     /// The `i`-th text.
     Text { at: usize },
 }
@@ -335,6 +339,8 @@ pub enum Src {
 #[derive(Clone, Debug)]
 pub struct Binding {
     pub name: String,
+    /// The EffectCraft parameter id (the first one for a value split over several sliders).
+    pub id: String,
     pub kind: PKind,
     pub src: Src,
     /// For string choices: the value of each option.
@@ -354,6 +360,8 @@ pub struct LayerBinding {
 pub struct Bindings {
     pub items: Vec<Binding>,
     pub layers: Vec<LayerBinding>,
+    /// Push buttons: (EffectCraft parameter id, OFX name).
+    pub buttons: Vec<(String, String)>,
 }
 
 /// Coordinates the position conversion needs.
@@ -363,7 +371,8 @@ pub struct CoordCtx {
     pub origin: [f64; 2],
     /// Buffer pixels per layer pixel.
     pub scale: f64,
-    /// Layer height in layer pixels.
+    /// Layer size in layer pixels.
+    pub layer_w: f64,
     pub layer_h: f64,
 }
 
@@ -375,11 +384,19 @@ impl Bindings {
         let scale = if cc.scale > 0.0 { cc.scale } else { 1.0 };
         for b in &self.items {
             let v = match (&b.src, b.kind) {
+                (Src::Text { at }, PKind::Int | PKind::Bool | PKind::Double) => {
+                    let Some(x) = texts.get(*at).and_then(|s| s.trim().parse::<f64>().ok()).filter(|x| x.is_finite()) else { continue };
+                    vec![if b.kind == PKind::Double { PVal::Double(x) } else { PVal::Int(x.round() as i32) }]
+                }
                 (Src::Text { at }, _) => vec![PVal::text(texts.get(*at).map(String::as_str).unwrap_or(""))],
-                (Src::Pos { at, with_z, flip }, _) => {
+                (Src::Pos { at, with_z, flip, centred }, _) => {
                     let (px, py) = (f(*at), f(*at + 1));
-                    let ly = (py - cc.origin[1]) / scale;
-                    let mut v = vec![PVal::Double((px - cc.origin[0]) / scale), PVal::Double(if *flip { cc.layer_h - ly } else { ly })];
+                    let (lx, ly) = ((px - cc.origin[0]) / scale, (py - cc.origin[1]) / scale);
+                    let mut v = if *centred {
+                        vec![PVal::Double(lx / cc.layer_w.max(1.0) * 2.0 - 1.0), PVal::Double(1.0 - ly / cc.layer_h.max(1.0) * 2.0)]
+                    } else {
+                        vec![PVal::Double(lx), PVal::Double(if *flip { cc.layer_h - ly } else { ly })]
+                    };
                     if *with_z {
                         v.push(PVal::Double(f(*at + 2)));
                     }
@@ -504,7 +521,10 @@ fn group_path(p: &ParamObj, by_name: &HashMap<String, &ParamObj>, page_of: &Hash
 
 /// Map the descriptor parameters (and the clips that become Layer parameters) to EffectCraft
 /// parameters. `page_order` is `kOfxPluginPropParamPageOrder`.
-pub fn map_params(set: &ParamSet, page_order: &[String], layer_clips: &[String]) -> Mapped {
+/// `centred_points`: the plug-in keeps 2D positions with a normalised default in its own
+/// centre-origin -1..1 y-up space and reads them back unconverted (Red Giant Universe), instead of
+/// the canonical coordinates the OFX spec gives.
+pub fn map_params(set: &ParamSet, page_order: &[String], layer_clips: &[String], centred_points: bool) -> Mapped {
     let ptrs = set.all();
     // The boxes live as long as the set, which outlives this function.
     let objs: Vec<&ParamObj> = ptrs.iter().filter_map(|p| unsafe { p.as_ref() }).collect();
@@ -554,12 +574,22 @@ pub fn map_params(set: &ParamSet, page_order: &[String], layer_clips: &[String])
         flat += 1;
     }
 
-    let push = |params: &mut Vec<PluginParam>, used: &mut HashSet<String>, base: &str, name: String, kind: PluginParamKind, group: &str| {
+    let push = |params: &mut Vec<PluginParam>, used: &mut HashSet<String>, base: &str, name: String, kind: PluginParamKind, group: &str| -> String {
         let id = sanitize_id(base, used);
-        params.push(PluginParam { id, name, kind, group: group.to_string() });
+        params.push(PluginParam { id: id.clone(), name, kind, group: group.to_string() });
+        id
     };
 
     for p in order {
+        // EffectCraft 0.26 rejects the whole effect list on a Button kind, so the compat build leaves push buttons out.
+        if cfg!(feature = "compat-026") && p.kind == PKind::Push {
+            continue;
+        }
+        if p.kind == PKind::Push && !p.props.flag(PP_SECRET, false) {
+            let id = push(&mut params, &mut used, &p.name, label_of(p), PluginParamKind::Button, &group_path(p, &by_name, &page_of));
+            bindings.buttons.push((id, p.name.clone()));
+            continue;
+        }
         if !p.kind.has_value() {
             continue;
         }
@@ -571,28 +601,37 @@ pub fn map_params(set: &ParamSet, page_order: &[String], layer_clips: &[String])
         match p.kind {
             PKind::Double => {
                 if secret {
+                    let id = push(&mut params, &mut used, &p.name, name, PluginParamKind::Hidden { default: String::new() }, &group);
+                    bindings.items.push(Binding { name: p.name.clone(), id, kind: p.kind, src: Src::Text { at: texts }, choices: vec![] });
+                    texts += 1;
                     continue;
                 }
                 let ty = p.props.str(PP_DOUBLE_TYPE).unwrap_or_default();
                 let kind = if ty == DOUBLE_TYPE_ANGLE { PluginParamKind::Angle { default: d(0) } } else { slider(p, 0, false, d(0)) };
-                push(&mut params, &mut used, &p.name, name, kind, &group);
-                bindings.items.push(Binding { name: p.name.clone(), kind: p.kind, src: Src::Flat { at: flat, n: 1 }, choices: vec![] });
+                let id = push(&mut params, &mut used, &p.name, name, kind, &group);
+                bindings.items.push(Binding { name: p.name.clone(), id, kind: p.kind, src: Src::Flat { at: flat, n: 1 }, choices: vec![] });
                 flat += 1;
             }
             PKind::Int => {
                 if secret {
+                    let id = push(&mut params, &mut used, &p.name, name, PluginParamKind::Hidden { default: String::new() }, &group);
+                    bindings.items.push(Binding { name: p.name.clone(), id, kind: p.kind, src: Src::Text { at: texts }, choices: vec![] });
+                    texts += 1;
                     continue;
                 }
-                push(&mut params, &mut used, &p.name, name, slider(p, 0, true, d(0)), &group);
-                bindings.items.push(Binding { name: p.name.clone(), kind: p.kind, src: Src::Flat { at: flat, n: 1 }, choices: vec![] });
+                let id = push(&mut params, &mut used, &p.name, name, slider(p, 0, true, d(0)), &group);
+                bindings.items.push(Binding { name: p.name.clone(), id, kind: p.kind, src: Src::Flat { at: flat, n: 1 }, choices: vec![] });
                 flat += 1;
             }
             PKind::Bool => {
                 if secret {
+                    let id = push(&mut params, &mut used, &p.name, name, PluginParamKind::Hidden { default: String::new() }, &group);
+                    bindings.items.push(Binding { name: p.name.clone(), id, kind: p.kind, src: Src::Text { at: texts }, choices: vec![] });
+                    texts += 1;
                     continue;
                 }
-                push(&mut params, &mut used, &p.name, name, PluginParamKind::Checkbox { default: d(0) != 0.0 }, &group);
-                bindings.items.push(Binding { name: p.name.clone(), kind: p.kind, src: Src::Flat { at: flat, n: 1 }, choices: vec![] });
+                let id = push(&mut params, &mut used, &p.name, name, PluginParamKind::Checkbox { default: d(0) != 0.0 }, &group);
+                bindings.items.push(Binding { name: p.name.clone(), id, kind: p.kind, src: Src::Flat { at: flat, n: 1 }, choices: vec![] });
                 flat += 1;
             }
             PKind::Choice | PKind::StrChoice => {
@@ -612,8 +651,8 @@ pub fn map_params(set: &ParamSet, page_order: &[String], layer_clips: &[String])
                     (d(0).max(0.0) as u32, vec![])
                 };
                 let default = if (default as usize) < options.len() { default } else { 0 };
-                push(&mut params, &mut used, &p.name, name, PluginParamKind::Popup { options, default }, &group);
-                bindings.items.push(Binding { name: p.name.clone(), kind: p.kind, src: Src::Flat { at: flat, n: 1 }, choices });
+                let id = push(&mut params, &mut used, &p.name, name, PluginParamKind::Popup { options, default }, &group);
+                bindings.items.push(Binding { name: p.name.clone(), id, kind: p.kind, src: Src::Flat { at: flat, n: 1 }, choices });
                 flat += 1;
             }
             PKind::Rgb | PKind::Rgba => {
@@ -622,9 +661,9 @@ pub fn map_params(set: &ParamSet, page_order: &[String], layer_clips: &[String])
                 }
                 let n = if p.kind == PKind::Rgb { 3 } else { 4 };
                 let default = [d(0), d(1), d(2), if n == 4 { d(3) } else { 1.0 }];
-                push(&mut params, &mut used, &p.name, name, PluginParamKind::Color { default }, &group);
+                let id = push(&mut params, &mut used, &p.name, name, PluginParamKind::Color { default }, &group);
                 // The manifest colour is always RGBA; an RGB parameter reads the first three.
-                bindings.items.push(Binding { name: p.name.clone(), kind: p.kind, src: Src::Flat { at: flat, n }, choices: vec![] });
+                bindings.items.push(Binding { name: p.name.clone(), id, kind: p.kind, src: Src::Flat { at: flat, n }, choices: vec![] });
                 flat += 4;
             }
             PKind::Double2D | PKind::Double3D => {
@@ -639,27 +678,43 @@ pub fn map_params(set: &ParamSet, page_order: &[String], layer_clips: &[String])
                 if xy {
                     let normalised = p.props.str(PP_DEFAULT_COORDINATE_SYSTEM).as_deref() == Some(COORDS_NORMALISED);
                     let flip = ty == DOUBLE_TYPE_XY_ABSOLUTE;
+                    let centred = centred_points && normalised && n == 2;
                     let kind = if n == 3 {
                         PluginParamKind::Point3 { default: [d(0), d(1), d(2)] }
                     } else {
-                        let (fx, fy) = if normalised {
+                        let (fx, fy) = if centred {
+                            ((d(0) + 1.0) / 2.0, (1.0 - d(1)) / 2.0)
+                        } else if normalised {
                             (d(0), if flip { 1.0 - d(1) } else { d(1) })
                         } else {
                             (d(0) / NOMINAL_PROJECT[0], if flip { 1.0 - d(1) / NOMINAL_PROJECT[1] } else { d(1) / NOMINAL_PROJECT[1] })
                         };
                         PluginParamKind::Point { default: [fx, fy] }
                     };
-                    push(&mut params, &mut used, &p.name, name, kind, &group);
-                    bindings.items.push(Binding { name: p.name.clone(), kind: p.kind, src: Src::Pos { at: flat, with_z: n == 3, flip }, choices: vec![] });
+                    let id = push(&mut params, &mut used, &p.name, name, kind, &group);
+                    bindings.items.push(Binding {
+                        name: p.name.clone(),
+                        id,
+                        kind: p.kind,
+                        src: Src::Pos { at: flat, with_z: n == 3, flip, centred },
+                        choices: vec![],
+                    });
                     flat += n;
                 } else {
                     let suffix = ["x", "y", "z"];
+                    let mut ids = vec![];
                     for (i, s) in suffix.iter().enumerate().take(n) {
                         let base = format!("{}_{s}", p.name);
                         let label = format!("{} {}", name, dim_label(p, i, &s.to_uppercase()));
-                        push(&mut params, &mut used, &base, label, slider(p, i, false, d(i)), &group);
+                        ids.push(push(&mut params, &mut used, &base, label, slider(p, i, false, d(i)), &group));
                     }
-                    bindings.items.push(Binding { name: p.name.clone(), kind: p.kind, src: Src::Flat { at: flat, n }, choices: vec![] });
+                    bindings.items.push(Binding {
+                        name: p.name.clone(),
+                        id: ids.into_iter().next().unwrap_or_default(),
+                        kind: p.kind,
+                        src: Src::Flat { at: flat, n },
+                        choices: vec![],
+                    });
                     flat += n;
                 }
             }
@@ -669,25 +724,32 @@ pub fn map_params(set: &ParamSet, page_order: &[String], layer_clips: &[String])
                 }
                 let n = if p.kind == PKind::Int2D { 2 } else { 3 };
                 let suffix = ["x", "y", "z"];
+                let mut ids = vec![];
                 for (i, s) in suffix.iter().enumerate().take(n) {
                     let base = format!("{}_{s}", p.name);
                     let label = format!("{} {}", name, dim_label(p, i, &s.to_uppercase()));
-                    push(&mut params, &mut used, &base, label, slider(p, i, true, d(i)), &group);
+                    ids.push(push(&mut params, &mut used, &base, label, slider(p, i, true, d(i)), &group));
                 }
-                bindings.items.push(Binding { name: p.name.clone(), kind: p.kind, src: Src::Flat { at: flat, n }, choices: vec![] });
+                bindings.items.push(Binding {
+                    name: p.name.clone(),
+                    id: ids.into_iter().next().unwrap_or_default(),
+                    kind: p.kind,
+                    src: Src::Flat { at: flat, n },
+                    choices: vec![],
+                });
                 flat += n;
             }
             PKind::Str => {
                 let default = dflt.first().and_then(as_string).unwrap_or_default();
                 let kind = if secret { PluginParamKind::Hidden { default } } else { PluginParamKind::Text { default } };
-                push(&mut params, &mut used, &p.name, name, kind, &group);
-                bindings.items.push(Binding { name: p.name.clone(), kind: p.kind, src: Src::Text { at: texts }, choices: vec![] });
+                let id = push(&mut params, &mut used, &p.name, name, kind, &group);
+                bindings.items.push(Binding { name: p.name.clone(), id, kind: p.kind, src: Src::Text { at: texts }, choices: vec![] });
                 texts += 1;
             }
             PKind::Custom => {
                 let default = dflt.first().and_then(as_string).unwrap_or_default();
-                push(&mut params, &mut used, &p.name, name, PluginParamKind::Hidden { default }, &group);
-                bindings.items.push(Binding { name: p.name.clone(), kind: p.kind, src: Src::Text { at: texts }, choices: vec![] });
+                let id = push(&mut params, &mut used, &p.name, name, PluginParamKind::Hidden { default }, &group);
+                bindings.items.push(Binding { name: p.name.clone(), id, kind: p.kind, src: Src::Text { at: texts }, choices: vec![] });
                 texts += 1;
             }
             PKind::Bytes | PKind::Group | PKind::Page | PKind::Push => {}
@@ -702,7 +764,47 @@ pub fn flat_width(kind: &PluginParamKind) -> usize {
         PluginParamKind::Point { .. } => 2,
         PluginParamKind::Point3 { .. } => 3,
         PluginParamKind::Color { .. } => 4,
-        PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } => 0,
+        PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } | PluginParamKind::Button => 0,
         _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn centred_points_round_trip_universe_space() {
+        let b = Bindings {
+            items: vec![Binding {
+                name: "pos".into(),
+                id: "pos".into(),
+                kind: PKind::Double2D,
+                src: Src::Pos { at: 0, with_z: false, flip: true, centred: true },
+                choices: vec![],
+            }],
+            layers: vec![],
+            buttons: vec![],
+        };
+        let cc = CoordCtx { origin: [0.0, 0.0], scale: 1.0, layer_w: 1280.0, layer_h: 720.0 };
+        // A quarter in from the left and the top is (-0.5, 0.5) in the centre-origin y-up space.
+        let v = b.decode(&[320.0, 180.0], &[], &cc);
+        let got: Vec<f64> = v["pos"].iter().filter_map(as_double).collect();
+        assert_eq!(got, vec![-0.5, 0.5]);
+    }
+
+    #[test]
+    fn hidden_numbers_travel_as_text_and_empty_keeps_the_default() {
+        let hidden = |name: &str, kind, at| Binding { name: name.into(), id: name.into(), kind, src: Src::Text { at }, choices: vec![] };
+        let b = Bindings {
+            items: vec![hidden("fmt", PKind::Int, 0), hidden("gain", PKind::Double, 1), hidden("unset", PKind::Int, 2)],
+            layers: vec![],
+            buttons: vec![],
+        };
+        let cc = CoordCtx { origin: [0.0, 0.0], scale: 1.0, layer_w: 1.0, layer_h: 1.0 };
+        let v = b.decode(&[], &["1".into(), "2.5".into(), String::new()], &cc);
+        assert_eq!(v["fmt"].first().and_then(as_int), Some(1));
+        assert_eq!(v["gain"].first().and_then(as_double), Some(2.5));
+        assert!(!v.contains_key("unset"));
     }
 }

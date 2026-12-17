@@ -59,6 +59,7 @@ fn defaults(p: &dyn EffectPlugin, set: &[(&str, &[f64])]) -> (Vec<f64>, Vec<Stri
             PluginParamKind::Point3 { default } => flat.extend(default),
             PluginParamKind::Layer => flat.push(-1.0),
             PluginParamKind::Text { default } | PluginParamKind::Hidden { default } => texts.push(default.clone()),
+            PluginParamKind::Button => {}
         }
     }
     (flat, texts)

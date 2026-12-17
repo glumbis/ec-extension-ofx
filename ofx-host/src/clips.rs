@@ -146,9 +146,59 @@ pub struct PixBuf {
 unsafe impl Sync for PixBuf {}
 unsafe impl Send for PixBuf {}
 
+/// Large pixel buffers of dropped images, reused by the next images of the same size: a fresh
+/// 4K float buffer costs ~17 ms of page faults on first touch, twice a frame (input and output).
+/// Holds at most [`SPARE_MAX`] buffers, about what one frame used, and empties when the size
+/// changes, so idle memory stays one frame's worth.
+static SPARE: std::sync::Mutex<Vec<Vec<f32>>> = std::sync::Mutex::new(Vec::new());
+const SPARE_MAX: usize = 2;
+/// Smaller buffers aren't worth keeping (16 MB = a 1080p RGBA float image is 33 MB).
+const SPARE_MIN_LEN: usize = 4 << 20;
+
+/// A spare buffer of exactly `len` floats, contents unspecified.
+fn spare(len: usize) -> Option<Vec<f32>> {
+    if len < SPARE_MIN_LEN {
+        return None;
+    }
+    let mut pool = SPARE.lock().ok()?;
+    match pool.iter().position(|v| v.len() == len) {
+        Some(i) => Some(pool.swap_remove(i)),
+        None => {
+            pool.clear();
+            None
+        }
+    }
+}
+
+impl Drop for PixBuf {
+    fn drop(&mut self) {
+        let v = std::mem::take(self.cell.get_mut());
+        if v.len() >= SPARE_MIN_LEN
+            && let Ok(mut pool) = SPARE.lock()
+            && pool.len() < SPARE_MAX
+        {
+            pool.push(v);
+        }
+    }
+}
+
 impl PixBuf {
     pub fn zeroed(bytes: usize) -> PixBuf {
-        PixBuf { cell: UnsafeCell::new(vec![0.0; bytes.div_ceil(4).max(1)]), bytes }
+        let len = bytes.div_ceil(4).max(1);
+        let v = match spare(len) {
+            Some(mut v) => {
+                let row = len.div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get())).max(1);
+                par_fill(&mut v, row);
+                v
+            }
+            None => vec![0.0; len],
+        };
+        PixBuf { cell: UnsafeCell::new(v), bytes }
+    }
+    /// A buffer the caller overwrites completely (contents unspecified, no zeroing).
+    fn for_overwrite(bytes: usize) -> PixBuf {
+        let len = bytes.div_ceil(4).max(1);
+        PixBuf { cell: UnsafeCell::new(spare(len).unwrap_or_else(|| vec![0.0; len])), bytes }
     }
     pub fn ptr(&self) -> *mut u8 {
         unsafe { (*self.cell.get()).as_mut_ptr() as *mut u8 }
@@ -213,24 +263,35 @@ impl ClipImage {
         let (x0, y0, x1, y1) = crop;
         let w = x1.saturating_sub(x0);
         let h = y1.saturating_sub(y0);
-        let img = ClipImage::blank(bounds, rod, depth, comps);
-        if img.width() != w || img.height() != h {
-            return img;
+        let px = depth.bytes() * comps.channels();
+        if (bounds.x2 - bounds.x1).max(0) as usize != w || (bounds.y2 - bounds.y1).max(0) as usize != h {
+            return ClipImage::blank(bounds, rod, depth, comps);
         }
+        // Every row is written below.
+        let img = ClipImage { buf: PixBuf::for_overwrite(w * h * px), bounds, rod, row_bytes: (w * px) as i32, depth, comps, premult: IMAGE_PREMULTIPLIED };
         let px = img.pixel_bytes();
         let row_bytes = img.row_bytes as usize;
         // SAFETY: freshly created, not shared yet.
         let out = unsafe { img.buf.bytes_mut() };
-        for j in 0..h {
+        par_rows(out, row_bytes, |j, dst| {
             // OFX row j (from the bottom) is EffectCraft row y1 - 1 - j.
             let sy = y1 - 1 - j;
-            let Some(row) = src.get(sy * sw + x0..sy * sw + x0 + w) else { continue };
-            let Some(dst) = out.get_mut(j * row_bytes..j * row_bytes + w * px) else { continue };
+            let Some(row) = src.get(sy * sw + x0..sy * sw + x0 + w) else { return dst.fill(0) };
             for (p, d) in row.iter().zip(dst.chunks_exact_mut(px)) {
                 encode_pixel(*p, depth, comps, d);
             }
-        }
+        });
         img
+    }
+
+    /// Fill a fresh image with one colour (trace mode: shows whether a plug-in wrote its output).
+    pub fn fill(&self, c: [f32; 4]) {
+        let px = self.pixel_bytes();
+        // SAFETY: called before the image is handed to a plug-in; nothing else holds it.
+        let out = unsafe { self.buf.bytes_mut() };
+        for d in out.chunks_exact_mut(px) {
+            encode_pixel(c, self.depth, self.comps, d);
+        }
     }
 
     /// Write the image back into an EffectCraft buffer of exactly the image's size. Non-finite
@@ -244,10 +305,9 @@ impl ClipImage {
         let row_bytes = self.row_bytes as usize;
         // SAFETY: the plug-in's render has returned.
         let src = unsafe { self.buf.bytes_ref() };
-        for j in 0..h {
-            let dy = h - 1 - j;
-            let Some(row) = src.get(j * row_bytes..j * row_bytes + w * px) else { continue };
-            let Some(out) = dst.get_mut(dy * w..dy * w + w) else { continue };
+        par_rows(dst, w, |dy, out| {
+            let j = h - 1 - dy;
+            let Some(row) = src.get(j * row_bytes..j * row_bytes + w * px) else { return };
             for (s, d) in row.chunks_exact(px).zip(out.iter_mut()) {
                 let mut p = decode_pixel(s, self.depth, self.comps);
                 if premultiply {
@@ -262,8 +322,36 @@ impl ClipImage {
                 }
                 *d = p;
             }
-        }
+        });
     }
+}
+
+/// Zero `buf` across the machine's threads (`row` floats per piece).
+fn par_fill(buf: &mut [f32], row: usize) {
+    par_rows(buf, row, |_, r| r.fill(0.0));
+    let tail = buf.len() - buf.len() % row;
+    buf[tail..].fill(0.0);
+}
+
+/// Runs `f(row, pixels)` for every `row_len`-long row of `buf`, split across however many CPU
+/// threads this machine has (one on a single-core PC).
+fn par_rows<T: Send>(buf: &mut [T], row_len: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    if row_len == 0 {
+        return;
+    }
+    let rows = buf.len() / row_len;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, rows.max(1));
+    let per = rows.div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (c, chunk) in buf.chunks_mut(per * row_len).enumerate() {
+            let f = &f;
+            s.spawn(move || {
+                for (i, row) in chunk.chunks_exact_mut(row_len).enumerate() {
+                    f(c * per + i, row);
+                }
+            });
+        }
+    });
 }
 
 fn encode_pixel(p: [f32; 4], depth: Depth, comps: Comps, out: &mut [u8]) {
@@ -321,7 +409,31 @@ fn decode_pixel(s: &[u8], depth: Depth, comps: Comps) -> [f32; 4] {
 #[repr(C)]
 pub struct ImageObj {
     props: PropSet,
-    _img: Arc<ClipImage>,
+    img: Arc<ClipImage>,
+    /// The GPU copy the plug-in works on, when it renders on the GPU.
+    dev: Option<crate::gpu::DevBuf>,
+    /// An output image: its GPU bytes are copied back when it is released.
+    download: bool,
+    /// The render it belongs to.
+    owner: usize,
+    /// The OpenGL texture of a texture handle (0: none).
+    tex: u32,
+}
+
+/// How a GPU render's image is handed over.
+pub struct GpuImage {
+    pub api: crate::gpu::Api,
+    pub download: bool,
+    pub owner: usize,
+}
+
+impl ImageObj {
+    fn copy_back(&self) {
+        if let (true, Some(d)) = (self.download, &self.dev) {
+            // SAFETY: the plug-in has finished with this output image (released, or its render returned).
+            d.download(unsafe { self.img.buf.bytes_mut() });
+        }
+    }
 }
 
 fn live_images() -> &'static Mutex<HashSet<usize>> {
@@ -330,10 +442,19 @@ fn live_images() -> &'static Mutex<HashSet<usize>> {
 }
 
 /// Hand an image to the plug-in; the handle stays valid until [`release_image`].
-pub fn new_image_handle(img: &Arc<ClipImage>, render_scale: f64, unique: u64) -> *mut c_void {
+/// A handle for `img`; on the GPU (`gpu`), a GPU copy of it. Null when the copy can't be made.
+pub fn new_image_handle(img: &Arc<ClipImage>, render_scale: f64, unique: u64, gpu: Option<GpuImage>) -> *mut c_void {
+    let dev = match &gpu {
+        // SAFETY: the host filled this image before the render; nothing writes it now.
+        Some(g) => match crate::gpu::DevBuf::upload(g.api, unsafe { img.buf.bytes_ref() }) {
+            Some(d) => Some(d),
+            None => return std::ptr::null_mut(),
+        },
+        None => None,
+    };
     let props = PropSet::new();
     props.put_str(P_TYPE, TYPE_IMAGE);
-    props.put_ptr(IMG_DATA, img.buf.ptr() as usize);
+    props.put_ptr(IMG_DATA, dev.as_ref().map_or(img.buf.ptr() as usize, |d| d.handle));
     props.put_ints(IMG_BOUNDS, &[img.bounds.x1, img.bounds.y1, img.bounds.x2, img.bounds.y2]);
     props.put_ints(IMG_ROD, &[img.rod.x1, img.rod.y1, img.rod.x2, img.rod.y2]);
     props.put_int(IMG_ROW_BYTES, img.row_bytes);
@@ -344,7 +465,17 @@ pub fn new_image_handle(img: &Arc<ClipImage>, render_scale: f64, unique: u64) ->
     props.put_str(IE_COMPONENTS, img.comps.name());
     props.put_str(IE_PREMULTIPLICATION, img.premult);
     props.put_doubles(IE_RENDER_SCALE, &[render_scale, render_scale]);
-    let obj = Box::new(ImageObj { props, _img: img.clone() });
+    log::debug!(
+        "openfx: image {:?} rod {:?} row bytes {} {} {} on {}",
+        img.bounds,
+        img.rod,
+        img.row_bytes,
+        img.depth.name(),
+        img.comps.name(),
+        gpu.as_ref().map_or("CPU", |g| g.api.name())
+    );
+    let (download, owner) = gpu.map_or((false, 0), |g| (g.download, g.owner));
+    let obj = Box::new(ImageObj { props, img: img.clone(), dev, download, owner, tex: 0 });
     let ptr = Box::into_raw(obj) as usize;
     live_images().lock().unwrap_or_else(PoisonError::into_inner).insert(ptr);
     ptr as *mut c_void
@@ -358,6 +489,75 @@ pub fn release_image(h: *mut c_void) -> OfxStatus {
     }
     // SAFETY: the pointer was produced by Box::into_raw in `new_image_handle` and removed from
     // the live set exactly once.
-    drop(unsafe { Box::from_raw(ptr as *mut ImageObj) });
+    let obj = unsafe { Box::from_raw(ptr as *mut ImageObj) };
+    obj.copy_back();
+    if obj.tex != 0 {
+        crate::gpu::gl_free(obj.tex);
+    }
     K_STAT_OK
+}
+
+/// A texture handle (OpenGL render suite) for `img` held in texture `tex`; freed by [`release_image`].
+pub fn new_texture_handle(img: &Arc<ClipImage>, render_scale: f64, unique: u64, tex: u32) -> *mut c_void {
+    let h = new_image_handle(img, render_scale, unique, None);
+    // SAFETY: just made by `new_image_handle` and not handed out yet.
+    let obj = unsafe { &mut *(h as *mut ImageObj) };
+    obj.props.remove(IMG_DATA);
+    obj.props.put_int(IE_OPENGL_TEXTURE_INDEX, tex as i32);
+    obj.props.put_int(IE_OPENGL_TEXTURE_TARGET, 0x0DE1); // GL_TEXTURE_2D
+    obj.tex = tex;
+    h
+}
+
+/// Copy back the GPU output images of render `owner` the plug-in has not released yet.
+pub fn copy_back_outputs(owner: usize) {
+    let live = live_images().lock().unwrap_or_else(PoisonError::into_inner);
+    for &ptr in live.iter() {
+        // SAFETY: pointers in the live set are boxed `ImageObj`s not yet released (the lock keeps
+        // a release from freeing one meanwhile).
+        let obj = unsafe { &*(ptr as *const ImageObj) };
+        if obj.owner == owner {
+            obj.copy_back();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reused_buffer_comes_back_zeroed_or_fully_overwritten() {
+        // 1100x1000 RGBA float = 4.4M floats: big enough to be kept for reuse.
+        let (w, h) = (1100usize, 1000usize);
+        let r = OfxRectI { x1: 0, y1: 0, x2: w as i32, y2: h as i32 };
+        let img = ClipImage::blank(r, r, Depth::Float, Comps::Rgba);
+        img.fill([0.7; 4]);
+        drop(img);
+        let img = ClipImage::blank(r, r, Depth::Float, Comps::Rgba);
+        // SAFETY: not shared.
+        assert!(unsafe { img.buf.bytes_ref() }.iter().all(|b| *b == 0), "a blank image is transparent");
+        img.fill([0.7; 4]);
+        drop(img);
+        let src = vec![[0.25f32, 0.5, 0.75, 1.0]; w * h];
+        let img = ClipImage::from_rows(&src, w, (0, 0, w, h), r, r, Depth::Float, Comps::Rgba);
+        let mut back = vec![[0.0f32; 4]; w * h];
+        img.write_rows(&mut back, false);
+        assert!(back.iter().all(|p| *p == [0.25, 0.5, 0.75, 1.0]));
+    }
+
+    #[test]
+    fn rows_flip_into_ofx_and_back_unchanged_across_threads() {
+        let (w, h) = (7usize, 301usize);
+        let src: Vec<[f32; 4]> = (0..w * h).map(|i| [i as f32, 0.5, -(i as f32), 1.0]).collect();
+        let r = OfxRectI { x1: 0, y1: 0, x2: w as i32, y2: h as i32 };
+        let img = ClipImage::from_rows(&src, w, (0, 0, w, h), r, r, Depth::Float, Comps::Rgba);
+        // SAFETY: no plug-in holds this image.
+        let bytes = unsafe { img.buf.bytes_ref() };
+        // OFX row 0 is the bottom row: its first pixel is EffectCraft's last row's first pixel.
+        assert_eq!(f32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]), ((h - 1) * w) as f32);
+        let mut back = vec![[0.0f32; 4]; w * h];
+        img.write_rows(&mut back, false);
+        assert_eq!(back, src);
+    }
 }

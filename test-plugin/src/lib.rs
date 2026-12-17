@@ -1,4 +1,4 @@
-//! A tiny OpenFX plug-in bundle used to test EffectCraft's OFX host. It exports five effects:
+//! A tiny OpenFX plug-in bundle used to test EffectCraft's OFX host. It exports six effects:
 //!
 //! * `org.effectcraft.test.Invert`: filter, inverts the colours (double param `amount`);
 //! * `org.effectcraft.test.Echo`: filter, averages Source at `t` and `t - 1` (temporal access);
@@ -6,7 +6,9 @@
 //!   pixels and paints the new area opaque red;
 //! * `org.effectcraft.test.Mix`: general context, clips Source / Matte / Output, the Matte clip's
 //!   alpha multiplies the Source;
-//! * `org.effectcraft.test.AllParams`: declares every parameter type, passes the image through.
+//! * `org.effectcraft.test.AllParams`: declares every parameter type, passes the image through;
+//! * `org.effectcraft.test.RenderStatus`: filter, paints the render's status flags: red =
+//!   interactive, green = sequential, blue = draft (1) / thumbnail (0.5), alpha 1.
 //!
 //! Float RGBA only. Rows are addressed through `OfxImagePropRowBytes` (which may be negative).
 
@@ -25,8 +27,9 @@ const ECHO: usize = 1;
 const BORDER: usize = 2;
 const MIX: usize = 3;
 const ALL_PARAMS: usize = 4;
+const RENDER_STATUS: usize = 5;
 
-const LABELS: [&CStr; 5] = [c"EC Test Invert", c"EC Test Echo", c"EC Test Border", c"EC Test Mix", c"EC Test All Params"];
+const LABELS: [&CStr; 6] = [c"EC Test Invert", c"EC Test Echo", c"EC Test Border", c"EC Test Mix", c"EC Test All Params", c"EC Test Render Status"];
 
 static HOST: AtomicPtr<OfxHost> = AtomicPtr::new(null_mut());
 static SUITES: OnceLock<Suites> = OnceLock::new();
@@ -59,12 +62,13 @@ macro_rules! plug {
     };
 }
 
-static PLUGINS: [Plug; 5] = [
+static PLUGINS: [Plug; 6] = [
     plug!(c"org.effectcraft.test.Invert", INVERT),
     plug!(c"org.effectcraft.test.Echo", ECHO),
     plug!(c"org.effectcraft.test.Border", BORDER),
     plug!(c"org.effectcraft.test.Mix", MIX),
     plug!(c"org.effectcraft.test.AllParams", ALL_PARAMS),
+    plug!(c"org.effectcraft.test.RenderStatus", RENDER_STATUS),
 ];
 
 #[unsafe(no_mangle)]
@@ -98,6 +102,12 @@ unsafe fn dispatch(k: usize, action: &[u8], effect: Effect, in_args: Props, out_
             b"OfxImageEffectActionDescribeInContext" => describe_in_context(k, effect),
             b"OfxImageEffectActionGetRegionOfDefinition" if k == BORDER => border_rod(effect, in_args, out_args),
             b"OfxImageEffectActionRender" => render(k, effect, in_args),
+            // The push button: the plug-in answers by setting its custom parameter, as plug-ins
+            // that open their own window (Mocha Pro) store their data.
+            b"OfxActionInstanceChanged" if k == ALL_PARAMS && suites().get_string(in_args, c"OfxPropName").as_deref() == Some("button") => {
+                (suites().param.set_value)(param(effect, c"custom"), c"pressed".as_ptr());
+                OK
+            }
             _ => REPLY_DEFAULT,
         }
     }
@@ -382,6 +392,18 @@ unsafe fn render(k: usize, effect: Effect, in_args: Props) -> Status {
                     let a = if matte.is_some() { at(&matte, x, y)[3] } else { 1.0 };
                     at(&src, x, y).map(|v| v * a)
                 })
+            }
+            RENDER_STATUS => {
+                let flag = |name: &CStr| s.get_int(in_args, name, 0).unwrap_or(0) != 0;
+                let draft = flag(c"OfxImageEffectPropRenderQualityDraft");
+                let thumbnail = flag(c"OfxImageEffectPropThumbnailRender");
+                let px = [
+                    f32::from(u8::from(flag(c"OfxImageEffectPropInteractiveRenderStatus"))),
+                    f32::from(u8::from(flag(c"OfxImageEffectPropSequentialRenderStatus"))),
+                    if draft { 1.0 } else if thumbnail { 0.5 } else { 0.0 },
+                    1.0,
+                ];
+                Box::new(move |_, _| px)
             }
             _ => Box::new(move |x, y| at(&src, x, y)),
         };

@@ -8,7 +8,7 @@
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::clips::{ClipObj, new_image_handle, release_image};
+use crate::clips::{ClipObj, GpuImage, new_image_handle, new_texture_handle, release_image};
 use crate::ffi::*;
 use crate::instance::{ClipRole, EffectObj, RenderCtx};
 use crate::suites::memory::{host_alloc, host_free};
@@ -102,9 +102,26 @@ extern "C" fn clip_get_image(clip: Handle, time: f64, _region: *const OfxRectD, 
         if out.is_null() {
             return K_STAT_ERR_BAD_HANDLE;
         }
-        let Some(ctx) = ctx_of(c) else { return K_STAT_FAILED };
-        let Some(img) = ctx.image(&c.name, time) else { return K_STAT_FAILED };
-        let h = new_image_handle(&img, ctx.geom.scale, RenderCtx::next_image_id());
+        let Some(ctx) = ctx_of(c) else {
+            log::debug!("openfx: clipGetImage `{}` at {time} outside a render: refused", c.name);
+            return K_STAT_FAILED;
+        };
+        let Some(img) = ctx.image(&c.name, time) else {
+            log::debug!("openfx: clipGetImage `{}` at {time}: no image", c.name);
+            return K_STAT_FAILED;
+        };
+        log::debug!("openfx: clipGetImage `{}` at {time} (render at {} s)", c.name, ctx.time_sec);
+        let gpu = (*ctx.gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).map(|api| GpuImage {
+            api,
+            download: matches!(ctx.cfg.clip(&c.name).map(|k| &k.role), Some(ClipRole::Output)),
+            owner: std::sync::Arc::as_ptr(&ctx) as usize,
+        });
+        let h = new_image_handle(&img, ctx.geom.scale, RenderCtx::next_image_id(), gpu);
+        if h.is_null() {
+            log::debug!("openfx: clipGetImage `{}`: no room on the GPU", c.name);
+            return K_STAT_FAILED;
+        }
+        // SAFETY: `out` was checked non-null above and the plug-in passes a writable handle slot.
         unsafe { *out = h };
         K_STAT_OK
     })
@@ -112,6 +129,40 @@ extern "C" fn clip_get_image(clip: Handle, time: f64, _region: *const OfxRectD, 
 
 extern "C" fn clip_release_image(img: Handle) -> OfxStatus {
     guard(|| release_image(img))
+}
+
+/// OpenGL render suite: a clip's image as a texture, during an OpenGL render only. The output
+/// clip's texture is the one attached to the bound framebuffer.
+pub(crate) extern "C" fn clip_load_texture(clip: Handle, time: f64, _format: *const c_char, _region: *const OfxRectD, out: *mut Handle) -> OfxStatus {
+    guard(|| {
+        // SAFETY: as above.
+        let Some(c) = (unsafe { ClipObj::from_handle(clip) }) else { return K_STAT_ERR_BAD_HANDLE };
+        if out.is_null() {
+            return K_STAT_ERR_BAD_HANDLE;
+        }
+        let Some(ctx) = ctx_of(c) else { return K_STAT_FAILED };
+        if *ctx.gpu.lock().unwrap_or_else(std::sync::PoisonError::into_inner) != Some(crate::gpu::Api::OpenGl) {
+            log::debug!("openfx: clipLoadTexture `{}` at {time} outside an OpenGL render: refused", c.name);
+            return K_STAT_FAILED;
+        }
+        let found = if matches!(ctx.cfg.clip(&c.name).map(|k| &k.role), Some(ClipRole::Output)) {
+            ctx.output.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().zip(crate::gpu::gl_out_tex())
+        } else {
+            ctx.image(&c.name, time).and_then(|img| crate::gpu::gl_input(&img).map(|t| (img, t)))
+        };
+        let Some((img, tex)) = found else {
+            log::debug!("openfx: clipLoadTexture `{}` at {time}: no texture", c.name);
+            return K_STAT_FAILED;
+        };
+        let h = new_texture_handle(&img, ctx.geom.scale, RenderCtx::next_image_id(), tex);
+        // SAFETY: `out` was checked non-null above and the plug-in passes a writable handle slot.
+        unsafe { *out = h };
+        K_STAT_OK
+    })
+}
+
+pub(crate) extern "C" fn clip_free_texture(tex: Handle) -> OfxStatus {
+    guard(|| release_image(tex))
 }
 
 extern "C" fn clip_get_region_of_definition(clip: Handle, _time: f64, bounds: *mut OfxRectD) -> OfxStatus {

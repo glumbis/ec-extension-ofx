@@ -34,12 +34,43 @@ fn host_name() -> String {
     std::env::var("EFFECTCRAFT_OFX_HOST_NAME").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "EffectCraft".to_string())
 }
 
-fn build_host_props() -> PropSet {
+/// The host name for one plug-in: the first `EFFECTCRAFT_OFX_HOST_NAMES` entry
+/// (`prefix=name;prefix=name`, e.g. `com.redgiant=DaVinciResolveLite`) whose prefix starts its
+/// identifier (case-insensitive), else [`host_name`].
+fn host_name_for(ofx_id: &str, fallback: &str) -> String {
+    let map = std::env::var("EFFECTCRAFT_OFX_HOST_NAMES").unwrap_or_default();
+    name_from_map(&map, ofx_id).unwrap_or_else(|| fallback.to_string())
+}
+
+/// Finds the host name a binary works with (the helper probes it in child processes); `None`
+/// means "use the default".
+pub type HostProber = fn(&std::path::Path) -> Option<String>;
+static PROBER: OnceLock<HostProber> = OnceLock::new();
+
+/// Let `prober` choose each binary's host name (set once, before loading).
+pub fn set_host_prober(prober: HostProber) {
+    let _ = PROBER.set(prober);
+}
+
+/// The host name for a binary: the prober's answer, else [`host_name`].
+pub(crate) fn host_name_for_binary(bin: &std::path::Path) -> String {
+    PROBER.get().and_then(|f| f(bin)).unwrap_or_else(host_name)
+}
+
+fn name_from_map(map: &str, ofx_id: &str) -> Option<String> {
+    let id = ofx_id.to_ascii_lowercase();
+    map.split(';')
+        .filter_map(|e| e.split_once('='))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim()))
+        .find(|(k, v)| !k.is_empty() && !v.is_empty() && id.starts_with(k.as_str()))
+        .map(|(_, v)| v.to_string())
+}
+
+fn build_host_props(name: &str) -> PropSet {
     let p = PropSet::new();
-    let name = host_name();
     p.put_str(P_TYPE, TYPE_IMAGE_EFFECT_HOST);
-    p.put_str(P_NAME, &name);
-    p.put_str(P_LABEL, &name);
+    p.put_str(P_NAME, name);
+    p.put_str(P_LABEL, name);
     let mut ver = env!("CARGO_PKG_VERSION").split('.').map(|s| s.parse::<i32>().unwrap_or(0));
     p.put_ints(P_VERSION, &[ver.next().unwrap_or(0), ver.next().unwrap_or(0), ver.next().unwrap_or(0)]);
     p.put_str(P_VERSION_LABEL, env!("CARGO_PKG_VERSION"));
@@ -58,6 +89,10 @@ fn build_host_props() -> PropSet {
     p.put_int(IE_SETABLE_FIELDING, 0);
     p.put_str(IE_NATIVE_ORIGIN, IE_NATIVE_ORIGIN_BOTTOM_LEFT);
     p.put_str(IE_OPENGL_RENDER_SUPPORTED, "false");
+    // CUDA / OpenCL where this machine has them (see `gpu`); never Metal or OpenGL.
+    crate::gpu::put_host_props(&p);
+    // Draft renders are flagged on each render (EffectCraft's Fast Preview / draft quality).
+    p.put_int(IE_RENDER_QUALITY_DRAFT, 1);
     p.put_int(PH_SUPPORTS_CUSTOM_ANIMATION, 0);
     p.put_int(PH_SUPPORTS_STRING_ANIMATION, 0);
     p.put_int(PH_SUPPORTS_BOOLEAN_ANIMATION, 1);
@@ -71,18 +106,25 @@ fn build_host_props() -> PropSet {
     p
 }
 
-fn host_block() -> &'static HostBlock {
-    static HOST: OnceLock<HostBlock> = OnceLock::new();
-    HOST.get_or_init(|| {
-        let props = Box::new(build_host_props());
+fn host_block(name: &str) -> &'static HostBlock {
+    // One block per host name, kept for the whole process (plug-ins keep the pointer).
+    static HOSTS: OnceLock<std::sync::Mutex<std::collections::HashMap<String, &'static HostBlock>>> = OnceLock::new();
+    let mut hosts = HOSTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    hosts.entry(name.to_string()).or_insert_with(|| {
+        let props = Box::new(build_host_props(name));
         let handle = props.as_handle();
-        HostBlock { ofx: OfxHost { host: handle, fetch_suite }, _props: props }
+        Box::leak(Box::new(HostBlock { ofx: OfxHost { host: handle, fetch_suite }, _props: props }))
     })
 }
 
-/// The `OfxHost*` to give plug-ins (valid for the whole process).
-pub fn host_ptr() -> *mut OfxHost {
-    &host_block().ofx as *const OfxHost as *mut OfxHost
+/// The `OfxHost*` named `name` (valid for the whole process).
+pub fn host_ptr_named(name: &str) -> *mut OfxHost {
+    &host_block(name).ofx as *const OfxHost as *mut OfxHost
+}
+
+/// The `OfxHost*` for one plug-in: its `EFFECTCRAFT_OFX_HOST_NAMES` entry, else `fallback`.
+pub fn host_ptr_for(ofx_id: &str, fallback: &str) -> *mut OfxHost {
+    host_ptr_named(&host_name_for(ofx_id, fallback))
 }
 
 extern "C" fn fetch_suite(_host: Handle, name: *const c_char, version: c_int) -> *const c_void {
@@ -100,6 +142,8 @@ extern "C" fn fetch_suite(_host: Handle, name: *const c_char, version: c_int) ->
             (SUITE_INTERACT, 1) => &misc::INTERACT as *const OfxInteractSuiteV1 as *const c_void,
             (SUITE_PROGRESS, 1 | 2) => &misc::PROGRESS as *const OfxProgressSuite as *const c_void,
             (SUITE_TIMELINE, 1) => &misc::TIMELINE as *const OfxTimeLineSuiteV1 as *const c_void,
+            (SUITE_DIALOG, 1) => &misc::DIALOG as *const OfxDialogSuiteV1 as *const c_void,
+            (SUITE_OPENGL_RENDER, 1) => &misc::OPENGL_RENDER as *const OfxOpenGLRenderSuiteV1 as *const c_void,
             _ => {
                 crate::props::note_unknown(&format!("suite {name} v{version}"));
                 std::ptr::null()
@@ -107,4 +151,18 @@ extern "C" fn fetch_suite(_host: Handle, name: *const c_char, version: c_int) ->
         }
     })
     .unwrap_or(std::ptr::null())
+}
+
+#[cfg(test)]
+mod host_name_tests {
+    use super::name_from_map;
+
+    #[test]
+    fn the_first_matching_prefix_names_the_host() {
+        let map = " com.RedGiant = DaVinciResolveLite ; com.borisfx=Nuke;bad;=x;y=";
+        assert_eq!(name_from_map(map, "com.redgiant.vfx.opticalglow").as_deref(), Some("DaVinciResolveLite"));
+        assert_eq!(name_from_map(map, "com.borisfx.bcc3gaussian_blur").as_deref(), Some("Nuke"));
+        assert_eq!(name_from_map(map, "com.genarts.sapphire.lighting.s_glow"), None);
+        assert_eq!(name_from_map("", "com.redgiant.x"), None);
+    }
 }

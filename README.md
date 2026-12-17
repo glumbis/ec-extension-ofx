@@ -6,8 +6,8 @@
 > [this repository's Issues](https://github.com/glumbis/ec-extension-ofx/issues).
 
 Run **OpenFX (OFX) plug-ins** in [EffectCraft](https://github.com/storytold/effectcraft) as
-ordinary effects: RE:Vision **ReelSmart Motion Blur** and **Twixtor**, Boris FX **Sapphire**, the
-free OFX collections and other plug-ins with a CPU render path. They show up in Effects &
+ordinary effects: Boris FX **Continuum** and **Sapphire**, Red Giant **Universe**, RE:Vision
+**Twixtor**, the free OFX collections and other plug-ins with a CPU render path. They show up in Effects &
 Presets, their settings appear in Effect Controls, and they take keyframes and expressions.
 
 This is an **external effect helper**: a small program, `effectcraft-helper-ofx`, that EffectCraft
@@ -21,18 +21,56 @@ EffectCraft ──(pipe: small JSON messages)──▶ effectcraft-helper-ofx �
       └──────(shared frame file: the pixels)─────────┘
 ```
 
-| Plug-in | Status |
-|---|---|
-| RE:Vision ReelSmart Motion Blur (RSMB, Pro, Pro Vectors) | loads and renders (in-process build); retest through the helper pending |
-| RE:Vision Twixtor (Twixtor, Pro, Vectors In, Motion Vectors Create) | slow motion and speed ramps (in-process build); retest pending |
-| Boris FX Sapphire (~290 effects) | loads and renders (in-process build); retest pending |
-| `ec-test-ofx` (in this repo) | tested in CI on Windows, Linux and macOS through the helper |
+Tested on **Windows 11** (RTX 3060 6 GB, 16 GB RAM) with EffectCraft's own commands: each effect
+applied to a clip and a frame rendered, each preset applied and rendered. **macOS and Linux were not
+tested with real plug-ins**; CI builds and runs the test plug-in there.
+
+| Plug-in (OFX) | Version | Effects loaded and rendered | Presets listed | Presets rendered |
+|---|---|---|---|---|
+| Boris FX Continuum | 2027 (20.0.2) | 425 / 425 | 15,965 | 15,965 |
+| Boris FX Sapphire | 2027 (20.0) | 293 / 293 | 4,139 | 4,139 |
+| Red Giant Universe | 2027.0 | 106 / 106 | 1,960 | 1,960 |
+| Red Giant Magic Bullet, Trapcode, VFX | 2027 | 10 / 10 | — | — |
+| RE:Vision Twixtor | 5.5.1 (OFX) | 3 / 3 | — | — |
+| Topaz Video | 1.8.0 | 4 / 4 | — | — |
+| Dehancer Pro | 7.5.1 | 1 / 1 (one effect; film profiles, grain, halation, bloom and the rest are its settings) | — | — |
+| Boris FX Mocha Pro | 2026.5.1 | 1 / 1 (one effect; tracking, removal and the rest open in Mocha's own window) | — | — |
+| Boris FX Silhouette | 2026 | 1 / 1 (one effect that holds a Silhouette node tree; 157 non-ML nodes rendered, below) | — | — |
+| `ec-test-ofx` (in this repo) | — | tested in CI on Windows, Linux and macOS | — | — |
+
+13 effects render a blank frame on their own because they need a second clip or a reference frame
+(Sapphire compositing and FlickerMatch, cut transitions); set those inputs as in other hosts.
+All 22,064 presets apply and render with no errors. As in other hosts, some start out black until
+they are set up: compositing, blend and transition presets need their second clip picked, Face ML
+presets need a face in the shot, and some mask presets output only the matte.
+Presets: `.bsp`, `.xml`, `.gp` and `.rgx` files are read by the helper (EffectCraft reads no
+plug-in preset format) and listed under Effects & Presets ▸ Animation Presets ▸ Plug-in Presets.
+
+Silhouette's tools (its nodes, ML and non-ML) live inside the one Silhouette effect and can be driven by
+Silhouette's own Python scripting once the user allows scripting in Silhouette. 157 non-ML nodes, each
+in a saved Silhouette project, render through the helper, and render the same on every helper version tested.
+
+First start, on the same machine, from an empty config and an emptied file cache: pressing **Search for
+OFX Plug-ins** loads all 849 effects and 22,064 presets in about 40 s.
+
+A 4K export (3840×2160, 80 frames, a Continuum Particle Illusion preset), 2 rounds each, pixels identical across every build:
+
+| EffectCraft build | 8-bit time/frame | 32-bit time/frame | EffectCraft memory peak |
+|---|---|---|---|
+| plug-in presets branch only | 0.46 s | 0.57 s | 7.7 GB |
+| + GPU upload fix | 0.38 s | 0.51 s | 7.9 GB |
+| + export cache cap | 0.44 s | 0.55 s | 2.0 GB |
+| + all three fixes | 0.38 s | 0.50 s | 1.9 GB |
+
+With the GPU upload fix the 8-bit export matches After Effects rendering the same preset at 8-bit
+on this machine: about 0.39 s per frame.
 
 ## What you need
 
-- An EffectCraft build with **external effect helper** support. It's proposed upstream (branch
-  [`claude/openfx-external-helper-jdpn38`](https://github.com/glumbis/effectcraft/tree/claude/openfx-external-helper-jdpn38));
-  until it is merged, build EffectCraft from that branch.
+- EffectCraft with **external effect helper** support (in [storytold/effectcraft](https://github.com/storytold/effectcraft)
+  since November 2026). Plug-in presets, push buttons and Search for OFX Plug-ins also need
+  [storytold/effectcraft#5157](https://github.com/storytold/effectcraft/pull/5157); until it is merged, build EffectCraft from
+  [khuxx/effectcraft `push/new`](https://github.com/khuxx/effectcraft/tree/push/new).
 - The **OFX** versions of your plug-ins, installed with their own installers.
 
 ## Install
