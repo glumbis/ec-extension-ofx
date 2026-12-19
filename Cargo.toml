@@ -43,10 +43,6 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
-[features]
-# Build for EffectCraft 0.26: see effectcraft-ofx/compat-026.
-compat-026 = ["effectcraft-ofx/compat-026"]
-
 [dependencies]
 effectcraft-effects = { workspace = true }
 effectcraft-helper-host = { workspace = true }

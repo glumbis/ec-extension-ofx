@@ -581,10 +581,6 @@ pub fn map_params(set: &ParamSet, page_order: &[String], layer_clips: &[String],
     };
 
     for p in order {
-        // EffectCraft 0.26 rejects the whole effect list on a Button kind, so the compat build leaves push buttons out.
-        if cfg!(feature = "compat-026") && p.kind == PKind::Push {
-            continue;
-        }
         if p.kind == PKind::Push && !p.props.flag(PP_SECRET, false) {
             let id = push(&mut params, &mut used, &p.name, label_of(p), PluginParamKind::Button, &group_path(p, &by_name, &page_of));
             bindings.buttons.push((id, p.name.clone()));

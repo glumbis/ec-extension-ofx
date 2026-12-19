@@ -30,33 +30,6 @@ struct Ofx {
     serving: bool,
 }
 
-/// Whether the EffectCraft at `parent_exe` has the full helper in its own `helpers/` folder. The
-/// 0.26 build then offers nothing: that EffectCraft (the E1–E9 build) finds both, and the full one
-/// already serves every effect.
-fn has_full_helper(parent_exe: &std::path::Path) -> bool {
-    let exe = if cfg!(windows) { "effectcraft-helper-ofx.exe" } else { "effectcraft-helper-ofx" };
-    parent_exe.parent().is_some_and(|d| d.join("helpers").join(exe).is_file())
-}
-
-/// The program that started this one (Windows; elsewhere unknown).
-fn parent_exe() -> Option<PathBuf> {
-    if !cfg!(windows) {
-        return None;
-    }
-    let me = std::process::id();
-    let query = format!("(Get-Process -Id (Get-CimInstance Win32_Process -Filter 'ProcessId={me}').ParentProcessId).Path");
-    let mut cmd = std::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &query]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let out = cmd.output().ok()?;
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!path.is_empty()).then(|| PathBuf::from(path))
-}
-
 /// Load `path` and return the effects it registered (or had registered before).
 fn load(path: &std::path::Path) -> (Vec<Arc<dyn EffectPlugin>>, Vec<String>) {
     let report = effectcraft_ofx::load_path(path);
@@ -165,36 +138,13 @@ fn describe_all(bins: &[PathBuf], low: bool) -> Vec<(PathBuf, Vec<PluginManifest
     done
 }
 
-/// The effects of a binary the cache doesn't know, described by a child process under the host
-/// name it works with: the remembered one, else EffectCraft's, else the compatibility names (as
-/// [`probe_host`] tries them); the one that worked is remembered.
+/// The effects of a binary the cache doesn't know, described by a child process (a plug-in that
+/// crashes while it describes stops only that child).
 fn describe_new(bin: &std::path::Path, low: bool) -> (Vec<PluginManifest>, Vec<String>) {
-    let key = std::fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
-    let stamp = host_stamp(&key);
-    let memory = host_names_file();
-    let known = memory.as_deref().and_then(|m| remembered(m, &stamp));
-    // Plug-ins from one vendor folder want the same name: try what a neighbour took next.
-    let near = memory.as_deref().and_then(|m| remembered_near(m, &key));
-    let mut names: Vec<String> = known.iter().chain(near.iter()).cloned().collect();
-    for n in std::iter::once(default_host_name()).chain(FALLBACK_NAMES.iter().map(|n| n.to_string())) {
-        if !names.contains(&n) {
-            names.push(n);
-        }
+    match run_child("--describe", bin, low).as_deref().and_then(described) {
+        Some(found) => found,
+        None => (vec![], vec![format!("{}: its test process stopped or took too long", bin.display())]),
     }
-    let mut errors = vec![];
-    for name in names {
-        match run_child("--describe", bin, &name, low).as_deref().and_then(described) {
-            Some((list, errs)) if !list.is_empty() => {
-                if known.as_deref() != Some(name.as_str()) {
-                    remember_host(memory.as_deref(), &stamp, &name);
-                }
-                return (list, errs);
-            }
-            Some((_, errs)) => errors = errs,
-            None => errors = vec![format!("{}: its test process stopped or took too long", bin.display())],
-        }
-    }
-    (vec![], errors)
 }
 
 /// The line a `--describe` child ends with: this, then `{"effects": [manifests], "errors": [..]}`
@@ -236,12 +186,9 @@ impl Provider for Ofx {
         vec!["ofx".into(), "bundle".into()]
     }
     fn effects(&mut self) -> (Vec<Arc<dyn EffectPlugin>>, Vec<String>) {
-        if self.serving && cfg!(feature = "compat-026") && parent_exe().is_some_and(|p| has_full_helper(&p)) {
-            return (vec![], vec![]);
-        }
         // EffectCraft gets the cached effects at once and asks for the rest after start (`load` of
-        // ""), so it never waits for plug-ins to open. The 0.26 build doesn't ask: open them now.
-        let open = if !self.serving || cfg!(feature = "compat-026") { Open::Here } else { Open::No };
+        // ""), so it never waits for plug-ins to open.
+        let open = if self.serving { Open::No } else { Open::Here };
         let (mut all, errors, left) = collect(&self.paths, std::env::var_os(NO_CACHE).is_none(), open);
         if left > 0 {
             log::info!("{left} plug-in(s) not in the cache yet: they open after start");
@@ -259,7 +206,7 @@ impl Provider for Ofx {
         let paths = if own { self.paths.clone() } else { vec![PathBuf::from(path)] };
         // Plug-ins the cache doesn't know are described by child processes: the user's Search at
         // normal priority, what the start left for later below it.
-        let how = if cfg!(feature = "compat-026") { Open::Here } else { Open::Children { low: own } };
+        let how = Open::Children { low: own };
         let (effects, mut errors, _) = collect(&paths, true, how);
         if own {
             return Ok((effects, errors));
@@ -311,93 +258,22 @@ fn remember_picked(path: &std::path::Path) {
     let _ = std::fs::OpenOptions::new().create(true).append(true).open(&list).and_then(|mut f| writeln!(f, "{line}"));
 }
 
-/// Set in the child processes that try a host name, so they don't probe in turn.
+/// Set in the child processes that describe a binary, so they keep no state of their own.
 const PROBE_CHILD: &str = "EFFECTCRAFT_OFX_PROBE_CHILD";
-/// Names tried in order for a binary that offers nothing under the first. Compatibility names only:
-/// never a paid edition's name (that would be a way around a licence).
-const FALLBACK_NAMES: [&str; 1] = ["DaVinciResolveLite"];
 /// A child that takes longer than this to describe a binary counts as "no effects".
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
-/// The host name `bin` works with: remembered from an earlier start, else the first name under
-/// which a child process lists at least one effect (then remembered in the state folder).
-fn probe_host(bin: &std::path::Path) -> Option<String> {
-    if std::env::var_os(PROBE_CHILD).is_some() {
-        return None;
-    }
-    let default = default_host_name();
-    let stamp = host_stamp(bin);
-    let memory = host_names_file();
-    if let Some(name) = memory.as_deref().and_then(|m| remembered(m, &stamp)) {
-        return Some(name);
-    }
-    let mut names = vec![default.clone()];
-    names.extend(FALLBACK_NAMES.iter().map(|n| n.to_string()).filter(|n| *n != default));
-    let found = names.into_iter().find(|n| run_child("--list", bin, n, false).is_some_and(|o| listed_count(&o) > 0)).unwrap_or(default);
-    remember_host(memory.as_deref(), &stamp, &found);
-    Some(found)
-}
-
-fn default_host_name() -> String {
-    std::env::var("EFFECTCRAFT_OFX_HOST_NAME").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "EffectCraft".into())
-}
-
-/// Where the host name each binary works with is remembered.
-fn host_names_file() -> Option<PathBuf> {
-    std::env::var_os("EFFECTCRAFT_HELPER_STATE_DIR").map(|d| PathBuf::from(d).join("ofx_host_names.txt"))
-}
-
-/// A binary's key in that file: its (canonical) path and date, so an update is tried again.
-fn host_stamp(bin: &std::path::Path) -> String {
-    format!("{}|{}", bin.display(), mtime_secs(bin))
-}
-
-fn remember_host(memory: Option<&std::path::Path>, stamp: &str, name: &str) {
-    use std::io::Write;
-    // One line per write, appended: children side by side add theirs without mixing.
-    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let Some(m) = memory else { return };
-    let _g = WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let line = format!("{stamp}\t{name}\n");
-    let _ = std::fs::OpenOptions::new().create(true).append(true).open(m).and_then(|mut f| f.write_all(line.as_bytes()));
-}
-
-fn mtime_secs(p: &std::path::Path) -> u64 {
-    std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
-}
-
-/// The name last remembered for `stamp` (path and modification time, so an update probes again).
-fn remembered(memory: &std::path::Path, stamp: &str) -> Option<String> {
-    let text = std::fs::read_to_string(memory).ok()?;
-    text.lines().filter_map(|l| l.split_once('\t')).rfind(|(k, _)| *k == stamp).map(|(_, v)| v.trim().to_string())
-}
-
-/// The name last remembered for another binary in `bin`'s vendor folder (the one holding its
-/// `.ofx.bundle`).
-fn remembered_near(memory: &std::path::Path, bin: &std::path::Path) -> Option<String> {
-    let vendor = |b: &std::path::Path| {
-        let f = b.ancestors().find(|a| a.extension().is_some_and(|e| e.eq_ignore_ascii_case("bundle"))).and_then(|b| b.parent()).or(b.parent());
-        f.map(|f| f.to_string_lossy().to_lowercase())
-    };
-    let folder = vendor(bin)?;
-    let text = std::fs::read_to_string(memory).ok()?;
-    text.lines()
-        .filter_map(|l| l.split_once('\t'))
-        .rfind(|(k, _)| k.rsplit_once('|').is_some_and(|(p, _)| vendor(std::path::Path::new(p)).as_ref() == Some(&folder)))
-        .map(|(_, v)| v.trim().to_string())
-}
-
-/// This helper run as a child on `bin` (`mode`: `--list` or `--describe`) as the host `name`: its
+/// This helper run as a child on `bin` (`mode`: `--describe`) with the user's host names: its
 /// output, or `None` when it could not start or took longer than [`PROBE_TIMEOUT`]. `low`: at
 /// below-normal priority.
-fn run_child(mode: &str, bin: &std::path::Path, name: &str, low: bool) -> Option<String> {
+fn run_child(mode: &str, bin: &std::path::Path, low: bool) -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg(mode)
         .arg(bin)
         .env(PROBE_CHILD, "1")
-        .env("EFFECTCRAFT_OFX_HOST_NAME", name)
-        .env_remove("EFFECTCRAFT_OFX_HOST_NAMES")
+        // The child has no state folder: give it the names from the user's file too.
+        .env("EFFECTCRAFT_OFX_HOST_NAMES", effectcraft_ofx::suites::host_names_map())
         .env_remove("EFFECTCRAFT_HELPER_STATE_DIR")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -433,11 +309,6 @@ fn run_child(mode: &str, bin: &std::path::Path, name: &str, low: bool) -> Option
     finished.then_some(out)
 }
 
-/// The count in `--list`'s last line ("N effect(s), M error(s)").
-fn listed_count(out: &str) -> usize {
-    out.lines().rev().find_map(|l| l.split_once(" effect(s)")).and_then(|(n, _)| n.trim().parse().ok()).unwrap_or(0)
-}
-
 /// Map EffectCraft's frame exchange file: a 4K frame then costs one copy instead of a ~30 ms file
 /// read or write.
 #[allow(unsafe_code)]
@@ -463,7 +334,6 @@ fn main() {
         let dir = PathBuf::from(dir);
         effectcraft_ofx::set_state_dir(std::path::absolute(&dir).unwrap_or(dir));
     }
-    effectcraft_ofx::suites::set_host_prober(probe_host);
     effectcraft_helper_host::frames::set_mapper(map_frames);
     let mut paths = effectcraft_ofx::default_search_paths();
     paths.extend(picked_list().map(|l| picked_paths(&l)).unwrap_or_default());
@@ -510,20 +380,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_neighbour_in_the_vendor_folder_lends_its_host_name() {
-        let dir = std::env::temp_dir().join(format!("ofx-near-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let m = dir.join("names.txt");
-        let _ = std::fs::write(&m, "C:\\V\\A.ofx.bundle\\Contents\\Win64\\A.ofx|1\tDaVinciResolveLite\nC:\\W\\C.ofx|1\tEffectCraft\n");
-        let near = |p: &str| super::remembered_near(&m, std::path::Path::new(p));
-        assert_eq!(near("C:\\V\\B.ofx.bundle\\Contents\\Win64\\B.ofx").as_deref(), Some("DaVinciResolveLite"));
-        assert_eq!(near("C:\\X\\B.ofx.bundle\\Contents\\Win64\\B.ofx"), None);
-        // Only the same folder, not one above it.
-        assert_eq!(near("C:\\D.ofx.bundle\\Contents\\Win64\\D.ofx"), None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn a_described_list_is_read_from_its_marked_line() {
         let m = serde_json::json!({"api": 2, "id": "a.b", "name": "A", "category": "C", "version": "1", "author": "", "description": "", "params": []});
         let out = format!("plug-in noise\n{}{}\nmore noise\n", super::DESCRIBED, serde_json::json!({"effects": [m], "errors": ["e"]}));
@@ -531,13 +387,6 @@ mod tests {
         assert_eq!((list.len(), list.first().map(|m| m.id.as_str())), (1, Some("a.b")));
         assert_eq!(errors, ["e"]);
         assert!(super::described("crashed").is_none());
-    }
-
-    #[test]
-    fn the_listed_count_is_read_from_the_last_summary_line() {
-        assert_eq!(super::listed_count("a\tb\n106 effect(s), 0 error(s)\nnoise\n"), 106);
-        assert_eq!(super::listed_count("0 effect(s), 2 error(s)\n"), 0);
-        assert_eq!(super::listed_count("crashed"), 0);
     }
 
     #[test]
@@ -561,28 +410,6 @@ mod tests {
         let a = dir.join("A.ofx.bundle");
         let _ = std::fs::write(&list, format!("{}\n\n{}\n", a.display(), dir.join("gone").display()));
         assert_eq!(super::picked_paths(&list), vec![a]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_full_helper_beside_the_app_is_found() {
-        let dir = std::env::temp_dir().join(format!("ofx-full-{}", std::process::id()));
-        let exe = if cfg!(windows) { "effectcraft-helper-ofx.exe" } else { "effectcraft-helper-ofx" };
-        let app = dir.join("effectcraft.exe");
-        assert!(!super::has_full_helper(&app));
-        assert!(std::fs::create_dir_all(dir.join("helpers")).is_ok() && std::fs::write(dir.join("helpers").join(exe), b"").is_ok());
-        assert!(super::has_full_helper(&app));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_latest_remembered_name_wins() {
-        let dir = std::env::temp_dir().join(format!("ofx-host-names-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let m = dir.join("ofx_host_names.txt");
-        let _ = std::fs::write(&m, "a.ofx|1\tEffectCraft\nb.ofx|2\tEffectCraft\na.ofx|1\tDaVinciResolveLite\n");
-        assert_eq!(super::remembered(&m, "a.ofx|1").as_deref(), Some("DaVinciResolveLite"));
-        assert_eq!(super::remembered(&m, "a.ofx|9"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

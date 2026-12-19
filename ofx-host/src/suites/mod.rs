@@ -34,27 +34,36 @@ fn host_name() -> String {
     std::env::var("EFFECTCRAFT_OFX_HOST_NAME").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "EffectCraft".to_string())
 }
 
-/// The host name for one plug-in: the first `EFFECTCRAFT_OFX_HOST_NAMES` entry
-/// (`prefix=name;prefix=name`, e.g. `com.redgiant=DaVinciResolveLite`) whose prefix starts its
-/// identifier (case-insensitive), else [`host_name`].
+/// The file in the state folder where a user sets the host name some plug-ins need (the
+/// `EFFECTCRAFT_OFX_HOST_NAMES` entries, one per line; `#` starts a comment).
+pub const HOST_NAMES_FILE: &str = "ofx_host_names_by_plugin.txt";
+
+/// The user's host names: `EFFECTCRAFT_OFX_HOST_NAMES` (`key=name;key=name`), then the lines of
+/// [`HOST_NAMES_FILE`]. A key is the start of a plug-in identifier (`com.redgiantsoftware`) or of
+/// a binary's path (`C:\Program Files\Red Giant`), case-insensitive; the first that fits wins.
+/// The helper never picks another host's name itself: only these do.
+pub fn host_names_map() -> String {
+    let mut map = std::env::var("EFFECTCRAFT_OFX_HOST_NAMES").unwrap_or_default();
+    let file = crate::blocklist::state_dir().and_then(|d| std::fs::read_to_string(d.join(HOST_NAMES_FILE)).ok());
+    for line in file.iter().flat_map(|t| t.lines()) {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if !line.is_empty() {
+            map.push(';');
+            map.push_str(line);
+        }
+    }
+    map
+}
+
+/// The host name for one plug-in: its entry in [`host_names_map`], else `fallback`.
 fn host_name_for(ofx_id: &str, fallback: &str) -> String {
-    let map = std::env::var("EFFECTCRAFT_OFX_HOST_NAMES").unwrap_or_default();
-    name_from_map(&map, ofx_id).unwrap_or_else(|| fallback.to_string())
+    name_from_map(&host_names_map(), ofx_id).unwrap_or_else(|| fallback.to_string())
 }
 
-/// Finds the host name a binary works with (the helper probes it in child processes); `None`
-/// means "use the default".
-pub type HostProber = fn(&std::path::Path) -> Option<String>;
-static PROBER: OnceLock<HostProber> = OnceLock::new();
-
-/// Let `prober` choose each binary's host name (set once, before loading).
-pub fn set_host_prober(prober: HostProber) {
-    let _ = PROBER.set(prober);
-}
-
-/// The host name for a binary: the prober's answer, else [`host_name`].
+/// The host name for a binary (what `OfxSetHost` gets): an entry for its path, else [`host_name`].
 pub(crate) fn host_name_for_binary(bin: &std::path::Path) -> String {
-    PROBER.get().and_then(|f| f(bin)).unwrap_or_else(host_name)
+    let path = bin.to_string_lossy();
+    name_from_map(&host_names_map(), path.trim_start_matches(r"\\?\")).unwrap_or_else(host_name)
 }
 
 fn name_from_map(map: &str, ofx_id: &str) -> Option<String> {
@@ -164,5 +173,9 @@ mod host_name_tests {
         assert_eq!(name_from_map(map, "com.borisfx.bcc3gaussian_blur").as_deref(), Some("Nuke"));
         assert_eq!(name_from_map(map, "com.genarts.sapphire.lighting.s_glow"), None);
         assert_eq!(name_from_map("", "com.redgiant.x"), None);
+        // A key can also be the start of a binary's path.
+        let map = r"C:\Program Files\Red Giant=DaVinciResolveLite";
+        assert_eq!(name_from_map(map, r"c:\program files\red giant\Plugins\OFX\Shine.ofx").as_deref(), Some("DaVinciResolveLite"));
+        assert_eq!(name_from_map(map, r"C:\Program Files\Common Files\OFX\Plugins\x.ofx"), None);
     }
 }

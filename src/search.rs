@@ -5,7 +5,6 @@
 //! (`ec.presetPaths`) for its preset list. It never runs on its own: only when the user presses it.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use effectcraft_effects::plugin::{EffectPlugin, ParamChange, PluginFrame, PluginManifest, PluginParam, PluginParamKind, PluginParams};
 
@@ -23,18 +22,12 @@ const PRESET_PROBE: usize = 2000;
 
 pub struct Search {
     manifest: PluginManifest,
-    /// The checkbox state seen by the last render (0.26 build): a search runs when it gets ticked.
-    ticked: Mutex<bool>,
 }
 
 impl Search {
     pub fn new() -> Search {
         let param = |id: &str, name: &str, kind| PluginParam { id: id.into(), name: name.into(), group: String::new(), kind };
-        let trigger = if cfg!(feature = "compat-026") {
-            param("search", "Search now (tick it, then untick)", PluginParamKind::Checkbox { default: false })
-        } else {
-            param(BUTTON, "Search", PluginParamKind::Button)
-        };
+        let trigger = param(BUTTON, "Search", PluginParamKind::Button);
         let manifest = PluginManifest {
             api: 2,
             id: ID.into(),
@@ -45,7 +38,7 @@ impl Search {
             description: HINT.into(),
             params: vec![trigger, param("result", "Result", PluginParamKind::Text { default: HINT.into() })],
         };
-        Search { manifest, ticked: Mutex::new(false) }
+        Search { manifest }
     }
 
     /// Search, remember what was found, and say so → (message, plug-in folders to load, preset
@@ -75,14 +68,8 @@ impl EffectPlugin for Search {
         &self.manifest
     }
 
-    /// The picture is left as it is; in the 0.26 build a newly ticked box starts the search.
-    fn render(&self, _frame: &mut PluginFrame, params: &PluginParams, _time: f64) -> Result<(), String> {
-        let on = params.b("search");
-        let mut was = self.ticked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if on && !*was && cfg!(feature = "compat-026") {
-            let _ = self.run();
-        }
-        *was = on;
+    /// The picture is left as it is.
+    fn render(&self, _frame: &mut PluginFrame, _params: &PluginParams, _time: f64) -> Result<(), String> {
         Ok(())
     }
 

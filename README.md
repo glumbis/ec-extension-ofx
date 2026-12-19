@@ -38,6 +38,8 @@ tested with real plug-ins**; CI builds and runs the test plug-in there.
 | Boris FX Silhouette | 2026 | 1 / 1 (one effect that holds a Silhouette node tree; 157 non-ML nodes rendered, below) | — | — |
 | `ec-test-ofx` (in this repo) | — | tested in CI on Windows, Linux and macOS | — | — |
 
+Red Giant (Universe, Trapcode, VFX) and Dehancer list their effects only for host names they know;
+they were tested with an entry in `ofx_host_names_by_plugin.txt` (see [Using it](#using-it)).
 13 effects render a blank frame on their own because they need a second clip or a reference frame
 (Sapphire compositing and FlickerMatch, cut transitions); set those inputs as in other hosts.
 All 22,064 presets apply and render with no errors. As in other hosts, some start out black until
@@ -70,7 +72,8 @@ on this machine: about 0.39 s per frame.
 - EffectCraft with **external effect helper** support (in [storytold/effectcraft](https://github.com/storytold/effectcraft)
   since November 2026). Plug-in presets, push buttons and Search for OFX Plug-ins also need
   [storytold/effectcraft#5157](https://github.com/storytold/effectcraft/pull/5157); until it is merged, build EffectCraft from
-  [khuxx/effectcraft `push/new`](https://github.com/khuxx/effectcraft/tree/push/new).
+  [khuxx/effectcraft `push/new`](https://github.com/khuxx/effectcraft/tree/push/new). With EffectCraft 0.26
+  this helper shows only plug-ins it has already cached; keep the earlier helper release for 0.26.
 - The **OFX** versions of your plug-ins, installed with their own installers.
 
 ## Install
@@ -113,6 +116,18 @@ the control command `effect.helpers.list` shows whether EffectCraft started it.
   that crashes the helper 3 times is turned off; `effect.helpers.scan {"retry": true}` turns it
   back on. To start EffectCraft without any helper, set `EFFECTCRAFT_NO_HELPERS=1`.
 - Plug-in trials render a watermark until you activate them with the vendor's tools.
+- Some plug-ins offer nothing to a host they don't know. The helper always calls itself
+  `EffectCraft`; it never picks another host's name on its own. To give such plug-ins a host name
+  they accept, list them in `ofx_host_names_by_plugin.txt` in EffectCraft's settings folder (beside
+  the effect cache), one `key = host name` per line, `#` for comments, then press **Search for OFX
+  Plug-ins**. A key is the start of a plug-in identifier or of the plug-in file's folder:
+  ```
+  com.redgiant = YourHostName
+  C:\Program Files\Common Files\OFX\Plugins\DehancerPro = YourHostName
+  ```
+  Use a folder for plug-ins that check the host before they list their effects (Dehancer). Set
+  only a name your plug-in licence allows. `EFFECTCRAFT_OFX_HOST_NAMES` (`key=name;key=name`)
+  does the same and comes first; `EFFECTCRAFT_OFX_HOST_NAME` sets one name for every plug-in.
 
 Tips for RSMB, Twixtor and Sapphire, how OFX parameters and contexts map onto EffectCraft, and
 what isn't supported: **[docs/GUIDE.md](docs/GUIDE.md)**.
