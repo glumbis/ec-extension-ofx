@@ -19,8 +19,18 @@ fn with_set(h: Handle, name: *const c_char, f: impl FnOnce(&PropSet, &str) -> Of
         // SAFETY: the plug-in passes a handle it got from this host and a C string.
         let Some(ps) = (unsafe { PropSet::from_handle(h) }) else { return K_STAT_ERR_BAD_HANDLE };
         let Some(n) = (unsafe { str_arg(name) }) else { return K_STAT_ERR_UNKNOWN };
-        f(ps, n)
+        let st = f(ps, n);
+        if trace() {
+            log::debug!("openfx trace: prop `{n}` on {} -> status {st}, now {}", ps.tag(), ps.peek(n));
+        }
+        st
     })
+}
+
+/// `EFFECTCRAFT_OFX_TRACE=1`: log every property call a plug-in makes (debug; slow).
+pub(crate) fn trace() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var_os("EFFECTCRAFT_OFX_TRACE").is_some_and(|v| v == "1"))
 }
 
 fn set_one(h: Handle, name: *const c_char, index: c_int, v: PVal) -> OfxStatus {

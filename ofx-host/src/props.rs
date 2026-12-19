@@ -79,11 +79,21 @@ fn warned() -> &'static Mutex<HashSet<String>> {
     W.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Log a property the plug-in asked for that this host does not provide (once per name).
+/// Log something the plug-in asked for that this host does not provide (once per name).
 pub fn note_unknown(name: &str) {
+    note_unknown_in(name, &HashMap::new());
+}
+
+/// Log a property the plug-in asked for that this host does not provide (once per name), with the
+/// name and type of the set it asked (a param's, a clip's, ...) when the set has them.
+fn note_unknown_in(name: &str, map: &HashMap<String, Vec<PVal>>) {
     let first = warned().lock().unwrap_or_else(PoisonError::into_inner).insert(name.to_string());
     if first {
-        log::debug!("openfx: plug-in read property `{name}`, which this host does not provide");
+        let tag = |k: &str| match map.get(k).and_then(|v| v.first()) {
+            Some(PVal::Str(s)) => s.to_string_lossy().into_owned(),
+            _ => String::new(),
+        };
+        log::debug!("openfx: plug-in read property `{name}`, which this host does not provide (on `{}` {})", tag("OfxPropName"), tag("OfxPropType"));
     }
 }
 
@@ -217,8 +227,7 @@ impl PropSet {
     pub fn get_at(&self, name: &str, index: i32) -> Result<PVal, OfxStatus> {
         let map = self.lock();
         let Some(slot) = map.get(name) else {
-            drop(map);
-            note_unknown(name);
+            note_unknown_in(name, &map);
             return Err(K_STAT_ERR_UNKNOWN);
         };
         usize::try_from(index).ok().and_then(|i| slot.get(i)).cloned().ok_or(K_STAT_ERR_BAD_INDEX)
@@ -228,8 +237,7 @@ impl PropSet {
     pub fn get_str_ptr(&self, name: &str, index: i32) -> Result<*const std::ffi::c_char, OfxStatus> {
         let map = self.lock();
         let Some(slot) = map.get(name) else {
-            drop(map);
-            note_unknown(name);
+            note_unknown_in(name, &map);
             return Err(K_STAT_ERR_UNKNOWN);
         };
         match usize::try_from(index).ok().and_then(|i| slot.get(i)) {
@@ -240,18 +248,43 @@ impl PropSet {
     }
 
     pub fn dimension(&self, name: &str) -> Result<i32, OfxStatus> {
-        match self.lock().get(name) {
+        let map = self.lock();
+        match map.get(name) {
             Some(v) => Ok(v.len() as i32),
             None if APPENDABLE.contains(&name) => Ok(0),
             None => {
-                note_unknown(name);
+                note_unknown_in(name, &map);
                 Err(K_STAT_ERR_UNKNOWN)
             }
         }
     }
 
+    /// Back to no values; the property stays known (the C++ support library's `resetOptions` empties
+    /// a menu this way, then reads it again).
+    /// `name type` of this set, for logs.
+    pub fn tag(&self) -> String {
+        let map = self.lock();
+        let t = |k: &str| match map.get(k).and_then(|v| v.first()) {
+            Some(PVal::Str(s)) => s.to_string_lossy().into_owned(),
+            _ => String::new(),
+        };
+        format!("`{}` {}", t("OfxPropName"), t("OfxPropType"))
+    }
+
+    /// The values of `name`, short, for logs.
+    pub fn peek(&self, name: &str) -> String {
+        let s = format!("{:?}", self.lock().get(name));
+        s.chars().take(160).collect()
+    }
+
     pub fn reset(&self, name: &str) -> OfxStatus {
-        if self.lock().remove(name).is_some() { K_STAT_OK } else { K_STAT_ERR_UNKNOWN }
+        match self.lock().get_mut(name) {
+            Some(v) => {
+                v.clear();
+                K_STAT_OK
+            }
+            None => K_STAT_ERR_UNKNOWN,
+        }
     }
 }
 
@@ -291,5 +324,14 @@ mod tests {
         assert_eq!(ps.dimension(IE_SUPPORTED_CONTEXTS), Ok(1));
         // Every other unset property is still unknown, so missing host features stay visible.
         assert_eq!(ps.dimension("OfxImageEffectPropNotAProperty"), Err(K_STAT_ERR_UNKNOWN));
+    }
+
+    #[test]
+    fn a_reset_property_is_empty_but_still_known() {
+        let p = PropSet::new();
+        p.put_strs("OfxParamPropChoiceOption", &["a", "b"]);
+        assert_eq!(p.reset("OfxParamPropChoiceOption"), K_STAT_OK);
+        assert_eq!(p.dimension("OfxParamPropChoiceOption"), Ok(0));
+        assert_eq!(p.reset("nope"), K_STAT_ERR_UNKNOWN);
     }
 }

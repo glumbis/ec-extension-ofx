@@ -21,14 +21,18 @@ rust-version = "1.95"
 [workspace.dependencies]
 # EffectCraft crates (the external helper interface). Switch to storytold/effectcraft once it is
 # merged upstream.
-effectcraft-effects = { git = "https://github.com/glumbis/effectcraft", branch = "claude/openfx-external-helper-jdpn38" }
-effectcraft-keyframe = { git = "https://github.com/glumbis/effectcraft", branch = "claude/openfx-external-helper-jdpn38" }
-effectcraft-project = { git = "https://github.com/glumbis/effectcraft", branch = "claude/openfx-external-helper-jdpn38" }
-effectcraft-helper-host = { git = "https://github.com/glumbis/effectcraft", branch = "claude/openfx-external-helper-jdpn38" }
+effectcraft-effects = { git = "https://github.com/khuxx/effectcraft", rev = "d1eb7b6176f988f449fedc441260149f5dd650a8" }
+effectcraft-keyframe = { git = "https://github.com/khuxx/effectcraft", rev = "d1eb7b6176f988f449fedc441260149f5dd650a8" }
+effectcraft-project = { git = "https://github.com/khuxx/effectcraft", rev = "d1eb7b6176f988f449fedc441260149f5dd650a8" }
+effectcraft-helper-host = { git = "https://github.com/khuxx/effectcraft", rev = "d1eb7b6176f988f449fedc441260149f5dd650a8" }
 effectcraft-ofx = { path = "ofx-host" }
 log = "0.4"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 libloading = "0.8"
+memmap2 = "0.9"
+roxmltree = "0.21"
+base64 = "0.23"
+miniz_oxide = "0.9"
 
 [package]
 name = "effectcraft-helper-ofx"
@@ -44,9 +48,12 @@ effectcraft-effects = { workspace = true }
 effectcraft-helper-host = { workspace = true }
 effectcraft-ofx = { workspace = true }
 log = { workspace = true }
-
-[dev-dependencies]
 serde_json = { workspace = true }
+memmap2 = { workspace = true }
+roxmltree = { workspace = true }
+base64 = { workspace = true }
+miniz_oxide = { workspace = true }
+effectcraft-keyframe = { workspace = true }
 
 [profile.release]
 opt-level = 3

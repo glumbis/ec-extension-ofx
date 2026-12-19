@@ -26,7 +26,10 @@ extern "C" fn param_define(set: Handle, ty: *const c_char, name: *const c_char, 
         // SAFETY: handles and strings come from the plug-in.
         let Some(eff) = (unsafe { EffectObj::from_handle(set) }) else { return K_STAT_ERR_BAD_HANDLE };
         let (Some(ty), Some(name)) = (unsafe { str_arg(ty) }, unsafe { str_arg(name) }) else { return K_STAT_ERR_UNKNOWN };
-        let Some(kind) = PKind::from_type(ty) else { return K_STAT_ERR_UNKNOWN };
+        let Some(kind) = PKind::from_type(ty) else {
+            log::debug!("openfx: plug-in defined parameter `{name}` of type `{ty}`, which this host does not support");
+            return K_STAT_ERR_UNKNOWN;
+        };
         match eff.params.define(eff as *const EffectObj, kind, name, eff.is_instance) {
             Ok(p) => {
                 if !props.is_null() {
@@ -124,6 +127,9 @@ fn get_value(h: Handle, mut va: VarArgs) -> OfxStatus {
     // The lock is held while pointers into a string value are handed out, so a concurrent
     // `set` cannot free it mid-copy of the pointer; the plug-in copies the string itself.
     let guard = p.value.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if super::property::trace() {
+        log::debug!("openfx trace: param `{}` get -> {:?}", p.name, *guard);
+    }
     write_value(p.kind, &guard, &mut va)
 }
 
@@ -138,9 +144,15 @@ fn get_value_at_time(h: Handle, mut va: VarArgs) -> OfxStatus {
         && let Some(map) = ctx.params_at(time)
         && let Some(vals) = map.get(&p.name)
     {
+        if super::property::trace() {
+            log::debug!("openfx trace: param `{}` at {time} (render) -> {vals:?}", p.name);
+        }
         return write_value(p.kind, vals, &mut va);
     }
     let guard = p.value.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if super::property::trace() {
+        log::debug!("openfx trace: param `{}` at {time} -> {:?}", p.name, *guard);
+    }
     write_value(p.kind, &guard, &mut va)
 }
 

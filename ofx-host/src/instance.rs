@@ -15,12 +15,17 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use effectcraft_effects::plugin::{PluginHost, PluginImage};
+use effectcraft_effects::plugin::{ParamChange, PluginHost, PluginImage};
 
 use crate::clips::{ClipImage, ClipObj, Comps, Depth};
 use crate::ffi::*;
-use crate::params::{Bindings, CoordCtx, ParamObj, ParamSet};
-use crate::props::{PVal, PropSet};
+use crate::params::{Bindings, CoordCtx, PKind, ParamObj, ParamSet, Src};
+use crate::props::{PVal, PropSet, as_double, as_int, as_string};
+
+/// `frame` is the one right after `last`.
+fn follows(last: Option<f64>, frame: f64) -> bool {
+    last.is_some_and(|l| (frame - l - 1.0).abs() < 1e-6)
+}
 
 /// The marker at the start of every [`EffectObj`].
 pub const EFFECT_MAGIC: u32 = 0x4F46_5845; // "OFXE"
@@ -87,11 +92,24 @@ pub struct EffectCfg {
     pub context: String,
     pub clips: Vec<ClipCfg>,
     pub depth: Depth,
+    /// Every depth the plug-in supports.
+    pub supported: Vec<Depth>,
     pub safety: Safety,
     pub slave_params: Vec<String>,
 }
 
 impl EffectCfg {
+    /// The depth to render a project of `bits` per channel with, as After Effects picks it:
+    /// the project's own depth when supported, else the nearest deeper one, else the deepest.
+    pub fn depth_for(&self, bits: u32) -> Depth {
+        let order = match bits {
+            8 => [Depth::Byte, Depth::Short, Depth::Float],
+            16 => [Depth::Short, Depth::Float, Depth::Byte],
+            _ => [Depth::Float, Depth::Short, Depth::Byte],
+        };
+        order.into_iter().find(|d| self.supported.contains(d)).unwrap_or(self.depth)
+    }
+
     pub fn clip(&self, name: &str) -> Option<&ClipCfg> {
         self.clips.iter().find(|c| c.name == name)
     }
@@ -150,6 +168,9 @@ impl EffectObj {
             message: Mutex::new(String::new()),
         });
         o.props.put_str(P_TYPE, TYPE_IMAGE_EFFECT);
+        // Plug-in-set lists start empty, not missing: some plug-ins append by reading the dimension first.
+        o.props.put(IE_SUPPORTED_CONTEXTS, vec![]);
+        o.props.put(IE_SUPPORTED_PIXEL_DEPTHS, vec![]);
         o
     }
 
@@ -158,6 +179,8 @@ impl EffectObj {
     /// # Safety
     /// `h` must be null or point to readable memory; the reference is only used during a callback.
     pub unsafe fn from_handle<'a>(h: *mut c_void) -> Option<&'a EffectObj> {
+        // During a dialog the plug-in may use its dialog `user_data` as its instance handle.
+        let h = crate::suites::misc::dialog_instance(h as usize).map_or(h, |i| i as *mut c_void);
         if h.is_null() || unsafe { std::ptr::read(h as *const u32) } != EFFECT_MAGIC {
             return None;
         }
@@ -280,7 +303,7 @@ impl Geometry {
     }
 
     pub fn coord(&self) -> CoordCtx {
-        CoordCtx { origin: self.origin, scale: self.scale, layer_h: self.layer[1] }
+        CoordCtx { origin: self.origin, scale: self.scale, layer_w: self.layer[0], layer_h: self.layer[1] }
     }
 }
 
@@ -340,6 +363,10 @@ pub struct RenderCtx {
     params_cache: Mutex<HashMap<i64, ParamValues>>,
     /// The source's OFX frame range, asked of the host once ([`RenderCtx::frame_range`]).
     span: OnceLock<Option<(f64, f64)>>,
+    /// Don't remember a missing image: a button's window asks a host that may answer later.
+    pub retry_misses: bool,
+    /// The GPU API of the render running now (`None`: CPU images).
+    pub gpu: Mutex<Option<crate::gpu::Api>>,
 }
 
 impl RenderCtx {
@@ -373,6 +400,8 @@ impl RenderCtx {
             cache: Mutex::new(HashMap::new()),
             params_cache: Mutex::new(HashMap::new()),
             span: OnceLock::new(),
+            retry_misses: false,
+            gpu: Mutex::new(None),
         }
     }
 
@@ -413,15 +442,25 @@ impl RenderCtx {
         self.geom.to_canon(self.geom.src_rect())
     }
 
+    /// The time to read parameters at: when no parameter changes over time (the host says so)
+    /// every time reads as the render's own, so a plug-in sampling many times (Particle Illusion's
+    /// pre-roll) costs one host call per render instead of one per time.
+    fn param_secs(&self, ofx_time: f64) -> f64 {
+        if self.with_host(|h| h.params_static()) == Some(true) { self.time_sec } else { self.secs(ofx_time) }
+    }
+
     /// Parameter values (by OFX name) at another time, through the host.
     pub fn params_at(&self, ofx_time: f64) -> Option<Arc<HashMap<String, Vec<PVal>>>> {
-        let sec = self.secs(ofx_time);
+        let sec = self.param_secs(ofx_time);
         let key = (sec * 1.0e6).round() as i64;
         if let Some(v) = self.params_cache.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
             return Some(v.clone());
         }
+        let asked = std::time::Instant::now();
         let (flat, texts) = self.with_host(|h| h.params_at(sec))??;
+        let got = asked.elapsed();
         let map = Arc::new(self.bindings.decode(&flat, &texts, &self.geom.coord()));
+        log::debug!("params_at {sec:.4}: host {} us, decode {} us", got.as_micros(), (asked.elapsed() - got).as_micros());
         let mut cache = self.params_cache.lock().unwrap_or_else(PoisonError::into_inner);
         if cache.len() > 256 {
             cache.clear();
@@ -434,7 +473,7 @@ impl RenderCtx {
     /// nothing is cached, so sampling a long range (parameter derivatives and integrals) does not
     /// evict the entries a render needs.
     pub fn param_at(&self, name: &str, ofx_time: f64) -> Option<Vec<PVal>> {
-        let sec = self.secs(ofx_time);
+        let sec = self.param_secs(ofx_time);
         let key = (sec * 1.0e6).round() as i64;
         if let Some(v) = self.params_cache.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
             return v.get(name).cloned();
@@ -491,7 +530,9 @@ impl RenderCtx {
         if cache.len() > 64 {
             cache.clear();
         }
-        cache.insert(key, img.clone());
+        if img.is_some() || !self.retry_misses {
+            cache.insert(key, img.clone());
+        }
         img
     }
 
@@ -516,6 +557,8 @@ pub struct Prefs {
     pub comps: HashMap<String, Comps>,
     /// The output is straight-alpha and must be premultiplied after the render.
     pub out_unpremult: bool,
+    /// The output changes over time even when the input does not (`OfxImageEffectFrameVarying`).
+    pub frame_varying: bool,
 }
 
 /// A live plug-in instance.
@@ -526,6 +569,18 @@ pub struct Instance {
     pub prefs: Prefs,
     pub created: bool,
     pub rendered: bool,
+    /// The values EffectCraft last gave each parameter. A value EffectCraft still gives
+    /// unchanged is not applied again, so what the plug-in set on its own (from its window)
+    /// survives until EffectCraft has stored it ([`Instance::plugin_changes`]).
+    pub sent: Mutex<HashMap<String, Vec<PVal>>>,
+    /// Parameters given a new value since the last render, which tells the plug-in
+    /// (`InstanceChanged`): values are also applied before a padding measure or a button press,
+    /// and the render must still announce those.
+    pub unannounced: Mutex<Vec<String>>,
+    /// The plug-in was told an OpenGL context is attached (before its first OpenGL render).
+    pub gl_attached: bool,
+    /// The frame of this instance's last render, to tell a render in frame order (an export).
+    pub last_frame: Option<f64>,
 }
 
 unsafe impl Send for Instance {}
@@ -556,7 +611,7 @@ impl Instance {
         obj.props.put_double(IE_PROJECT_PAR, 1.0);
         obj.props.put_double(IE_EFFECT_DURATION, UNKNOWN_DURATION);
         obj.props.put_int(IE_SEQUENTIAL_RENDER, 0);
-        obj.props.put_str(IE_OPENGL_ENABLED, "false");
+        obj.props.put_int(IE_OPENGL_ENABLED, 0);
         let comps: HashMap<String, Comps> = cfg.clips.iter().map(|c| (c.name.clone(), c.comps)).collect();
         obj.each_clip(|c| {
             let comp = comps.get(&c.name).copied().unwrap_or(Comps::Rgba);
@@ -573,9 +628,22 @@ impl Instance {
             c.props.put_str(CLIP_FIELD_ORDER, FIELD_NONE);
             c.props.put_int(CLIP_CONTINUOUS_SAMPLES, 0);
             c.props.put_int(CLIP_CONNECTED, 1);
+            // Dehancer reads it before rendering and passes the input through when it is missing.
+            c.props.put_int(CLIP_THUMBNAIL, 0);
         });
-        let prefs = Prefs { depth: cfg.depth, comps, out_unpremult: false };
-        Instance { obj, entry, cfg, prefs, created: false, rendered: false }
+        let prefs = Prefs { depth: cfg.depth, comps, out_unpremult: false, frame_varying: false };
+        Instance {
+            obj,
+            entry,
+            cfg,
+            prefs,
+            created: false,
+            rendered: false,
+            sent: Mutex::new(HashMap::new()),
+            unannounced: Mutex::new(Vec::new()),
+            gl_attached: false,
+            last_frame: None,
+        }
     }
 
     pub fn handle(&self) -> *const c_void {
@@ -612,6 +680,9 @@ impl Instance {
         if let Some(p) = out.str(IE_PREMULTIPLICATION) {
             prefs.out_unpremult = p == IMAGE_UNPREMULTIPLIED;
         }
+        if let Some(v) = out.int(IE_FRAME_VARYING) {
+            prefs.frame_varying = v != 0;
+        }
         // Keep the clip properties in step with the decision.
         self.obj.each_clip(|c| {
             c.props.put_str(IE_PIXEL_DEPTH, prefs.depth.name());
@@ -647,18 +718,72 @@ impl Instance {
         self.obj.set_render(None);
     }
 
-    /// Apply new parameter values; returns the names whose value changed.
-    pub fn apply_values(&self, values: &HashMap<String, Vec<PVal>>) -> Vec<String> {
-        let mut changed = Vec::new();
+    /// Apply new parameter values; returns the names whose value changed. Values EffectCraft
+    /// gave before are skipped (see [`Instance::sent`]).
+    /// Give the plug-in EffectCraft's values; the changed names are kept for [`Instance::take_unannounced`].
+    pub fn apply_values(&self, values: &HashMap<String, Vec<PVal>>) {
+        let mut changed = self.unannounced.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
         for (name, v) in values {
             let Some(p) = self.obj.param(name) else { continue };
+            if sent.get(name).is_some_and(|old| same_values(old, v)) {
+                continue;
+            }
+            sent.insert(name.clone(), v.clone());
             if !same_values(&p.values(), v) {
                 p.set_values(v.clone());
-                changed.push(name.clone());
+                if !changed.contains(name) {
+                    changed.push(name.clone());
+                }
             }
         }
+    }
+
+    /// The parameters changed since the last call, sorted.
+    pub fn take_unannounced(&self) -> Vec<String> {
+        let mut changed = std::mem::take(&mut *self.unannounced.lock().unwrap_or_else(PoisonError::into_inner));
         changed.sort();
         changed
+    }
+
+    /// The parameters the plug-in set on its own since EffectCraft last gave or was told their
+    /// value, as EffectCraft values; they count as told afterwards.
+    // shortcut: text and one-value parameters only; positions and multi-component values are not reported, add them when a plug-in writes those from its window.
+    pub fn plugin_changes(&self, bindings: &Bindings) -> Vec<ParamChange> {
+        let mut out = Vec::new();
+        let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        for b in &bindings.items {
+            let Some(p) = self.obj.param(&b.name) else { continue };
+            let now = p.values();
+            // A hidden number left empty in EffectCraft was never given: compare with its default.
+            let hidden_number = matches!((&b.src, b.kind), (Src::Text { .. }, PKind::Int | PKind::Bool | PKind::Double));
+            let base = sent.get(&b.name).cloned().or_else(|| hidden_number.then(|| p.props.all(PP_DEFAULT)));
+            if base.is_none_or(|old| same_values(&old, &now)) {
+                continue;
+            }
+            let first = now.first();
+            let change = match (&b.src, b.kind) {
+                (Src::Text { .. }, PKind::Double) => {
+                    first.and_then(as_double).map(|v| ParamChange { id: b.id.clone(), values: vec![], text: Some(v.to_string()) })
+                }
+                (Src::Text { .. }, PKind::Int | PKind::Bool) => {
+                    first.and_then(as_int).map(|v| ParamChange { id: b.id.clone(), values: vec![], text: Some(v.to_string()) })
+                }
+                (Src::Text { .. }, _) => first.and_then(as_string).map(|t| ParamChange { id: b.id.clone(), values: vec![], text: Some(t) }),
+                (Src::Flat { n: 1, .. }, PKind::StrChoice) => {
+                    let t = first.and_then(as_string).unwrap_or_default();
+                    b.choices.iter().position(|c| *c == t).map(|i| ParamChange { id: b.id.clone(), values: vec![i as f64], text: None })
+                }
+                (Src::Flat { n: 1, .. }, PKind::Double) => first.and_then(as_double).map(|v| ParamChange { id: b.id.clone(), values: vec![v], text: None }),
+                (Src::Flat { n: 1, .. }, _) => first.and_then(as_int).map(|v| ParamChange { id: b.id.clone(), values: vec![f64::from(v)], text: None }),
+                _ => None,
+            };
+            if let Some(c) = change {
+                sent.insert(b.name.clone(), now);
+                out.push(c);
+            }
+        }
+        out
     }
 
     /// `kOfxActionInstanceChanged` for one parameter.
@@ -670,8 +795,9 @@ impl Instance {
         inp.put_double(P_TIME, time);
         inp.put_doubles(IE_RENDER_SCALE, &[1.0, 1.0]);
         self.entry.call(ACT_BEGIN_INSTANCE_CHANGED, self.handle(), Some(&inp), None);
-        self.entry.call(ACT_INSTANCE_CHANGED, self.handle(), Some(&inp), None);
+        let st = self.entry.call(ACT_INSTANCE_CHANGED, self.handle(), Some(&inp), None);
         self.entry.call(ACT_END_INSTANCE_CHANGED, self.handle(), Some(&inp), None);
+        log::debug!("openfx: instance changed `{name}` at {time}: status {st}");
     }
 
     /// `GetRegionOfDefinition`: the canonical RoD, or `None` for "use the default".
@@ -743,13 +869,19 @@ impl Instance {
         map
     }
 
+    /// Whether a render at `frame` follows this instance's last one by exactly one frame, as an
+    /// export renders: OFX's "sequential render" (EffectCraft doesn't say what a render is for).
+    pub fn sequential(&self, frame: f64) -> bool {
+        follows(self.last_frame, frame)
+    }
+
     fn sequence_args(&self, time: f64, scale: f64) -> PropSet {
         let inp = PropSet::new();
         inp.put_doubles(IE_FRAME_RANGE, &[time, time]);
         inp.put_double(IE_FRAME_STEP, 1.0);
         inp.put_int(P_IS_INTERACTIVE, 0);
         inp.put_doubles(IE_RENDER_SCALE, &[scale, scale]);
-        inp.put_int(IE_SEQUENTIAL_RENDER_STATUS, 0);
+        inp.put_int(IE_SEQUENTIAL_RENDER_STATUS, i32::from(self.sequential(time)));
         inp.put_int(IE_INTERACTIVE_RENDER_STATUS, 0);
         inp
     }
@@ -763,17 +895,20 @@ impl Instance {
     }
 
     /// `kOfxImageEffectActionRender`.
-    pub fn render(&self, time: f64, window: OfxRectI, scale: f64) -> OfxStatus {
+    pub fn render(&self, time: f64, window: OfxRectI, scale: f64, gpu: Option<crate::gpu::Api>) -> OfxStatus {
         let inp = PropSet::new();
         inp.put_double(P_TIME, time);
         inp.put_str(IE_FIELD_TO_RENDER, FIELD_NONE);
         inp.put_ints(IE_RENDER_WINDOW, &[window.x1, window.y1, window.x2, window.y2]);
         inp.put_doubles(IE_RENDER_SCALE, &[scale, scale]);
-        inp.put_int(IE_SEQUENTIAL_RENDER_STATUS, 0);
+        inp.put_int(IE_SEQUENTIAL_RENDER_STATUS, i32::from(self.sequential(time)));
         inp.put_int(IE_INTERACTIVE_RENDER_STATUS, 0);
         inp.put_int(IE_RENDER_QUALITY_DRAFT, 0);
         inp.put_int(IE_THUMBNAIL_RENDER, 0);
         inp.put_int(IE_NO_SPATIAL_AWARENESS, 0);
+        // CUDA or OpenCL images when `gpu` says so; never OpenGL or Metal.
+        inp.put_int(IE_OPENGL_ENABLED, 0);
+        crate::gpu::put_render_args(&inp, gpu);
         self.entry.call(ACT_RENDER, self.handle(), Some(&inp), None)
     }
 }
@@ -799,7 +934,34 @@ fn same_values(a: &[PVal], b: &[PVal]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_render_depth_follows_the_project_like_after_effects() {
+        use crate::clips::Depth::{Byte, Float, Short};
+        let cfg = |supported: Vec<Depth>| EffectCfg {
+            context: String::new(),
+            clips: vec![],
+            depth: Float,
+            supported,
+            safety: Safety::InstanceSafe,
+            slave_params: vec![],
+        };
+        let all = cfg(vec![Byte, Short, Float]);
+        assert_eq!([all.depth_for(8), all.depth_for(16), all.depth_for(32)], [Byte, Short, Float]);
+        // A float-only plug-in gets float in an 8 bpc project; one without float gets the deepest it has.
+        assert_eq!(cfg(vec![Float]).depth_for(8), Float);
+        assert_eq!(cfg(vec![Byte, Short]).depth_for(32), Short);
+    }
+
     use super::*;
+
+    #[test]
+    fn a_render_one_frame_after_the_last_is_sequential() {
+        assert!(follows(Some(4.0), 5.0));
+        assert!(!follows(None, 5.0));
+        assert!(!follows(Some(5.0), 5.0));
+        assert!(!follows(Some(2.0), 5.0));
+        assert!(!follows(Some(6.0), 5.0));
+    }
 
     #[test]
     fn spans_become_frame_ranges() {

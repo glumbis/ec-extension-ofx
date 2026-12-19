@@ -7,8 +7,8 @@
 //! holding the binary's canonical path) in the state directory, keeps it exclusively locked, and
 //! removes it once the binary has been loaded and described, successfully or with an ordinary
 //! error. If the process dies in between, the marker survives and the OS releases the lock; on
-//! the next first load of any process a marker that can be locked is moved to
-//! `ofx_blocklist.txt` (one path per line) and that binary is skipped from then on. A marker that
+//! the next first load of any process a marker that can be locked makes the binary a suspect
+//! (`ofx_suspects.txt`), and a second one in a row moves it to `ofx_blocklist.txt` (one path per line) and that binary is skipped from then on. A marker that
 //! is still locked belongs to another EffectCraft process that is loading right now and is left
 //! alone. `effect.plugins.scanOfx {"retry": true}` or deleting the line brings a binary back.
 //!
@@ -27,6 +27,10 @@ const MARKER_PREFIX: &str = "ofx_loading.";
 const MARKER_SUFFIX: &str = ".txt";
 /// The binaries that crashed the process while loading, one path per line.
 const LIST: &str = "ofx_blocklist.txt";
+/// Binaries whose last load did not finish, one path per line. A process stopped from outside
+/// (EffectCraft quitting or restarting its helper) leaves a marker just like a crash, so a binary
+/// is blocklisted only when two loads in a row don't finish; a clean load clears it.
+const SUSPECTS: &str = "ofx_suspects.txt";
 
 fn state_dir_cell() -> &'static Mutex<Option<PathBuf>> {
     static C: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
@@ -42,7 +46,7 @@ pub fn set_state_dir(dir: PathBuf) {
     *state_dir_cell().lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
 }
 
-fn state_dir() -> Option<PathBuf> {
+pub(crate) fn state_dir() -> Option<PathBuf> {
     state_dir_cell().lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
@@ -59,14 +63,20 @@ pub fn clear() {
 struct Marker {
     path: PathBuf,
     file: File,
+    bin: String,
 }
 
 impl Marker {
     /// The load finished: unlock (closing the file releases the lock) and remove the marker.
     fn finish(self) {
-        let Marker { path, file } = self;
+        let Marker { path, file, bin } = self;
+        // Removed while still locked: unlocked first, another process starting up could take it
+        // for a crash marker and blocklist a binary that loaded fine.
+        let _ = std::fs::remove_file(&path);
         drop(file);
-        let _ = std::fs::remove_file(path);
+        if let Some(dir) = path.parent() {
+            set_suspect(dir, &bin, false);
+        }
     }
 }
 
@@ -105,6 +115,24 @@ fn read_list(dir: &Path) -> Vec<String> {
 fn is_blocked(dir: &Path, bin: &str) -> bool {
     let want = norm(bin);
     read_list(dir).iter().any(|l| norm(l) == want)
+}
+
+/// Add (`on`) or remove `bin` from the suspects; returns whether it was one before.
+fn set_suspect(dir: &Path, bin: &str, on: bool) -> bool {
+    let file = dir.join(SUSPECTS);
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let want = norm(bin);
+    let mut lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.is_empty()).collect();
+    let was = lines.iter().any(|l| norm(l) == want);
+    if was == on {
+        return was;
+    }
+    lines.retain(|l| norm(l) != want);
+    if on {
+        lines.push(bin);
+    }
+    let _ = if lines.is_empty() { std::fs::remove_file(&file) } else { std::fs::write(&file, lines.join("\n") + "\n") };
+    was
 }
 
 fn marker_path(dir: &Path, owner: u32) -> PathBuf {
@@ -146,7 +174,7 @@ fn check_and_mark(dir: &Path, bin: &Path, label: &str, owner: u32) -> Result<Opt
     // Locked for as long as the load runs; a lock failure only weakens the multi-process check.
     let _ = file.lock();
     let _ = file.write_all(key.as_bytes()).and_then(|()| file.flush());
-    Ok(Some(Marker { path, file }))
+    Ok(Some(Marker { path, file, bin: key.into_owned() }))
 }
 
 /// Markers left by processes that died while loading a binary: blocklist those binaries.
@@ -158,10 +186,13 @@ fn recover(dir: &Path) {
         let _ = file.read_to_string(&mut text);
         drop(file);
         let bin = text.lines().next().unwrap_or("").trim_end_matches('\r');
+        // Second unfinished load in a row: blocklist it (the first only makes it a suspect).
         if !bin.is_empty()
             && !is_blocked(dir, bin)
+            && set_suspect(dir, bin, true)
             && let Ok(mut f) = File::options().create(true).append(true).open(dir.join(LIST))
         {
+            set_suspect(dir, bin, false);
             let _ = writeln!(f, "{bin}");
         }
         let _ = std::fs::remove_file(&marker);
@@ -171,6 +202,7 @@ fn recover(dir: &Path) {
 /// Forget the blocklist and the markers of dead processes.
 fn clear_in(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(LIST));
+    let _ = std::fs::remove_file(dir.join(SUSPECTS));
     for marker in marker_files(dir) {
         if let Some(file) = take_dead(&marker) {
             drop(file);
@@ -210,6 +242,14 @@ mod tests {
         drop(m.map(|m| m.file));
     }
 
+    /// Two runs in a row die inside `b`'s load.
+    fn crash_twice(dir: &Path, b: &Path) {
+        for owner in [1, 2] {
+            crash(check_and_mark(dir, b, "x", owner).unwrap());
+            recover(dir);
+        }
+    }
+
     fn markers(dir: &Path) -> usize {
         marker_files(dir).len()
     }
@@ -234,9 +274,12 @@ mod tests {
         let t = TempDir::new("crash");
         let bad = bin("Bad.ofx");
         let good = bin("Good.ofx");
-        // Run 1 dies inside the plug-in.
+        // Run 1 dies inside the plug-in; run 2 only notes it (it may have been stopped from outside).
         crash(check_and_mark(&t.0, &bad, "Bad", 1).unwrap());
-        // Run 2 notices the marker.
+        recover(&t.0);
+        assert!(read_list(&t.0).is_empty());
+        // Run 2 dies there too; run 3 blocklists it.
+        crash(check_and_mark(&t.0, &bad, "Bad", 2).unwrap());
         recover(&t.0);
         assert_eq!(markers(&t.0), 0);
         assert_eq!(read_list(&t.0), vec![bad.to_string_lossy().into_owned()]);
@@ -246,6 +289,18 @@ mod tests {
         // A refused binary writes no marker, and other binaries still load.
         assert_eq!(markers(&t.0), 0);
         assert!(check_and_mark(&t.0, &good, "Good", 2).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_stop_then_a_clean_load_blocks_nothing() {
+        let t = TempDir::new("stopped");
+        let b = bin("Big.ofx");
+        crash(check_and_mark(&t.0, &b, "Big", 1).unwrap());
+        recover(&t.0);
+        check_and_mark(&t.0, &b, "Big", 2).unwrap().unwrap().finish();
+        crash(check_and_mark(&t.0, &b, "Big", 3).unwrap());
+        recover(&t.0);
+        assert!(!is_blocked(&t.0, &b.to_string_lossy()));
     }
 
     #[test]
@@ -266,8 +321,7 @@ mod tests {
     fn recovering_twice_does_not_duplicate_entries() {
         let t = TempDir::new("twice");
         let bad = bin("Bad.ofx");
-        crash(check_and_mark(&t.0, &bad, "Bad", 1).unwrap());
-        recover(&t.0);
+        crash_twice(&t.0, &bad);
         // Another marker for the same binary (for example after a manual retry that crashed again).
         let _ = std::fs::write(marker_path(&t.0, 7), bad.to_string_lossy().as_bytes());
         recover(&t.0);
@@ -278,9 +332,8 @@ mod tests {
     #[test]
     fn several_crashes_accumulate() {
         let t = TempDir::new("several");
-        for (i, n) in ["A.ofx", "B.ofx"].into_iter().enumerate() {
-            crash(check_and_mark(&t.0, &bin(n), n, i as u32).unwrap());
-            recover(&t.0);
+        for n in ["A.ofx", "B.ofx"] {
+            crash_twice(&t.0, &bin(n));
         }
         assert_eq!(read_list(&t.0).len(), 2);
         assert!(is_blocked(&t.0, &bin("A.ofx").to_string_lossy()));
@@ -292,8 +345,7 @@ mod tests {
     fn clear_forgets_everything() {
         let t = TempDir::new("clear");
         let bad = bin("Bad.ofx");
-        crash(check_and_mark(&t.0, &bad, "Bad", 1).unwrap());
-        recover(&t.0);
+        crash_twice(&t.0, &bad);
         assert!(check_and_mark(&t.0, &bad, "Bad", 2).is_err());
         // A leftover marker of a dead process goes too.
         let _ = std::fs::write(marker_path(&t.0, 3), b"C:\\x.ofx");
@@ -340,7 +392,9 @@ mod tests {
         let t = TempDir::new("case");
         crash(check_and_mark(&t.0, Path::new(r"C:\OFX\Plugins\Bad.ofx"), "Bad", 1).unwrap());
         recover(&t.0);
-        assert!(check_and_mark(&t.0, Path::new(r"c:\ofx\plugins\BAD.OFX"), "Bad", 2).is_err());
+        crash(check_and_mark(&t.0, Path::new(r"c:\OFX\plugins\bad.ofx"), "Bad", 2).unwrap());
+        recover(&t.0);
+        assert!(check_and_mark(&t.0, Path::new(r"c:\ofx\plugins\BAD.OFX"), "Bad", 3).is_err());
     }
 
     #[test]

@@ -75,6 +75,7 @@ fn defaults(p: &dyn EffectPlugin, set: &[(&str, &[f64])]) -> (Vec<f64>, Vec<Stri
             PluginParamKind::Point3 { default } => flat.extend(default),
             PluginParamKind::Layer => flat.push(-1.0),
             PluginParamKind::Text { default } | PluginParamKind::Hidden { default } => texts.push(default.clone()),
+            PluginParamKind::Button => {}
         }
     }
     (flat, texts)
@@ -120,10 +121,15 @@ const TIME: f64 = 1.0;
 /// Renders a `w`×`h` layer the way the engine does: pad by `padding()` on every side, then
 /// `render_v2`. Returns the padded width, the padding and the pixels.
 fn run(id: &str, w: u32, h: u32, layer: &[Px], set: &[(&str, &[f64])], host: &Host) -> Result<(u32, u32, Vec<Px>), String> {
+    run_at(id, w, h, layer, set, host, TIME)
+}
+
+/// [`run`] at layer time `time`.
+fn run_at(id: &str, w: u32, h: u32, layer: &[Px], set: &[(&str, &[f64])], host: &Host, time: f64) -> Result<(u32, u32, Vec<Px>), String> {
     let p = effect(id);
     let (flat, texts) = defaults(&*p, set);
     let params = PluginParams { manifest: p.manifest(), flat: &flat, texts: &texts };
-    let pad = p.padding(&params, TIME, 1.0, [w as f64, h as f64], host.instance_key());
+    let pad = p.padding(&params, time, 1.0, [w as f64, h as f64], host.instance_key());
     let (fw, fh) = (w + 2 * pad, h + 2 * pad);
     let mut pixels = vec![[0.0; 4]; (fw * fh) as usize];
     for y in 0..h {
@@ -132,7 +138,7 @@ fn run(id: &str, w: u32, h: u32, layer: &[Px], set: &[(&str, &[f64])], host: &Ho
         }
     }
     let mut frame = PluginFrame { width: fw, height: fh, pixels: &mut pixels, scale: 1.0, origin: [pad as f64; 2], layer_size: [w as f64, h as f64] };
-    p.render_v2(&mut frame, &params, TIME, host)?;
+    p.render_v2(&mut frame, &params, time, host)?;
     Ok((fw, pad, pixels))
 }
 
@@ -167,6 +173,42 @@ fn effects_are_registered_through_the_helper() {
     }
     let list = effectcraft_helper_host::list();
     assert_eq!(list["helpers"][0]["name"], "OpenFX", "{list}");
+}
+
+/// A render one frame after the instance's last one (an export, frames in order) reaches the
+/// plug-in as a sequential render; any other render does not. Never interactive, draft or thumbnail.
+#[test]
+fn a_render_in_frame_order_is_sequential() {
+    let _s = serial();
+    if setup().is_none() {
+        return;
+    }
+    let src = vec![[0.0, 0.0, 0.0, 1.0]];
+    let h = host(1, 1);
+    let frame = 1.0 / h.frame_rate();
+    for (at, want) in
+        [(TIME, [0.0, 0.0, 0.0, 1.0]), (TIME + frame, [0.0, 1.0, 0.0, 1.0]), (TIME + 2.0 * frame, [0.0, 1.0, 0.0, 1.0]), (TIME + 0.5, [0.0, 0.0, 0.0, 1.0])]
+    {
+        let (.., out) = run_at("org.effectcraft.test.renderstatus", 1, 1, &src, &[], &h, at).expect("render");
+        assert!(close(out[0], want), "at {at}: got {:?}, want {want:?}", out[0]);
+    }
+}
+
+#[test]
+fn a_button_press_reaches_the_plugin_and_its_answer_comes_back() {
+    let _s = serial();
+    if setup().is_none() {
+        return;
+    }
+    let p = effect("org.effectcraft.test.allparams");
+    let m = p.manifest();
+    let button = m.params.iter().find(|q| q.kind == PluginParamKind::Button).unwrap_or_else(|| panic!("no button in {:?}", m.params));
+    let (flat, texts) = defaults(p.as_ref(), &[]);
+    let params = PluginParams { manifest: m, flat: &flat, texts: &texts };
+    let changes = p.press(&button.id, &params, 0.0, [64.0, 48.0], 77).unwrap_or_else(|e| panic!("press: {e}"));
+    assert!(changes.iter().any(|c| c.id.ends_with("custom") && c.text.as_deref() == Some("pressed")), "{changes:?}");
+    // Reported once: the next ask has nothing new.
+    assert!(p.changes(77).is_empty());
 }
 
 #[test]

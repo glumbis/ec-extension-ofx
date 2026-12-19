@@ -52,6 +52,10 @@ pub const K_STAT_REPLY_YES: OfxStatus = 12;
 pub const K_STAT_REPLY_NO: OfxStatus = 13;
 pub const K_STAT_REPLY_DEFAULT: OfxStatus = 14;
 pub const K_STAT_UNLICENSED: OfxStatus = 15;
+/// A GPU (or OpenGL) render ran out of memory: free GPU memory and retry, or use the next mode.
+pub const K_STAT_GPU_OUT_OF_MEMORY: OfxStatus = 1001;
+/// A GPU (or OpenGL) render failed: retry with that GPU mode off.
+pub const K_STAT_GPU_RENDER_FAILED: OfxStatus = 1002;
 pub const K_STAT_ERR_IMAGE_FORMAT: OfxStatus = 1000;
 
 /// `OfxRangeD`.
@@ -280,12 +284,27 @@ pub struct OfxProgressSuite {
     pub progress_end: extern "C" fn(Handle) -> OfxStatus,
 }
 
+/// `OfxImageEffectOpenGLRenderSuiteV1`.
+#[repr(C)]
+pub struct OfxOpenGLRenderSuiteV1 {
+    pub clip_load_texture: extern "C" fn(Handle, f64, *const c_char, *const OfxRectD, *mut Handle) -> OfxStatus,
+    pub clip_free_texture: extern "C" fn(Handle) -> OfxStatus,
+    pub flush_resources: extern "C" fn() -> OfxStatus,
+}
+
 /// `OfxTimeLineSuiteV1`.
 #[repr(C)]
 pub struct OfxTimeLineSuiteV1 {
     pub get_time: extern "C" fn(Handle, *mut f64) -> OfxStatus,
     pub goto_time: extern "C" fn(Handle, f64) -> OfxStatus,
     pub get_time_bounds: extern "C" fn(Handle, *mut f64, *mut f64) -> OfxStatus,
+}
+
+/// `OfxDialogSuiteV1`: a plug-in asks to open its own window (`kOfxActionDialog` follows).
+#[repr(C)]
+pub struct OfxDialogSuiteV1 {
+    pub request_dialog: extern "C" fn(*mut c_void) -> OfxStatus,
+    pub notify_redraw_pending: extern "C" fn() -> OfxStatus,
 }
 
 /// Run a callback that is about to return into plug-in code: a panic must never unwind across
@@ -419,6 +438,8 @@ pub const SUITE_MESSAGE: &str = "OfxMessageSuite";
 pub const SUITE_INTERACT: &str = "OfxInteractSuite";
 pub const SUITE_PROGRESS: &str = "OfxProgressSuite";
 pub const SUITE_TIMELINE: &str = "OfxTimeLineSuite";
+pub const SUITE_DIALOG: &str = "OfxDialogSuite";
+pub const SUITE_OPENGL_RENDER: &str = "OfxImageEffectOpenGLRenderSuite";
 
 // Core properties.
 pub const P_API_VERSION: &str = "OfxPropAPIVersion";
@@ -515,6 +536,10 @@ pub const IE_UNMAPPED_FRAME_RANGE: &str = "OfxImageEffectPropUnmappedFrameRange"
 pub const IE_FRAME_VARYING: &str = "OfxImageEffectFrameVarying";
 pub const IE_RENDER_SCALE: &str = "OfxImageEffectPropRenderScale";
 pub const IE_RENDER_QUALITY_DRAFT: &str = "OfxImageEffectPropRenderQualityDraft";
+pub const IE_CUDA_ENABLED: &str = "OfxImageEffectPropCudaEnabled";
+pub const IE_OPENCL_ENABLED: &str = "OfxImageEffectPropOpenCLEnabled";
+pub const IE_METAL_ENABLED: &str = "OfxImageEffectPropMetalEnabled";
+pub const IE_METAL_COMMAND_QUEUE: &str = "OfxImageEffectPropMetalCommandQueue";
 pub const IE_PROJECT_EXTENT: &str = "OfxImageEffectPropProjectExtent";
 pub const IE_PROJECT_SIZE: &str = "OfxImageEffectPropProjectSize";
 pub const IE_PROJECT_OFFSET: &str = "OfxImageEffectPropProjectOffset";
@@ -525,7 +550,24 @@ pub const IE_ROD: &str = "OfxImageEffectPropRegionOfDefinition";
 pub const IE_ROI: &str = "OfxImageEffectPropRegionOfInterest";
 pub const IE_RENDER_WINDOW: &str = "OfxImageEffectPropRenderWindow";
 pub const IE_OPENGL_RENDER_SUPPORTED: &str = "OfxImageEffectPropOpenGLRenderSupported";
+pub const IE_OPENCL_RENDER_SUPPORTED: &str = "OfxImageEffectPropOpenCLRenderSupported";
+/// OFX 1.5: OpenCL *images* (cl_mem images) render support, on the host and on a plug-in.
+pub const IE_OPENCL_SUPPORTED: &str = "OfxImageEffectPropOpenCLSupported";
+pub const IE_CUDA_RENDER_SUPPORTED: &str = "OfxImageEffectPropCudaRenderSupported";
+pub const IE_CUDA_STREAM_SUPPORTED: &str = "OfxImageEffectPropCudaStreamSupported";
+pub const IE_CUDA_STREAM: &str = "OfxImageEffectPropCudaStream";
+/// DaVinci Resolve's clip property (not in the OFX headers): 1 when the clip feeds a thumbnail.
+pub const CLIP_THUMBNAIL: &str = "kOfxImageClipPropThumbnail";
+pub const IE_METAL_RENDER_SUPPORTED: &str = "OfxImageEffectPropMetalRenderSupported";
+/// "false": the plug-in renders only with a GPU mode, never with images in CPU memory.
+pub const IE_CPU_RENDER_SUPPORTED: &str = "OfxImageEffectPropCPURenderSupported";
 pub const IE_OPENGL_ENABLED: &str = "OfxImageEffectPropOpenGLEnabled";
+pub const IE_OPENCL_COMMAND_QUEUE: &str = "OfxImageEffectPropOpenCLCommandQueue";
+pub const IE_OPENGL_TEXTURE_INDEX: &str = "OfxImageEffectPropOpenGLTextureIndex";
+pub const IE_OPENGL_TEXTURE_TARGET: &str = "OfxImageEffectPropOpenGLTextureTarget";
+pub const ACT_OPENGL_CONTEXT_ATTACHED: &str = "OfxActionOpenGLContextAttached";
+/// Sent after a plug-in asked for a dialog: it may open its window now.
+pub const ACT_DIALOG: &str = "OfxActionDialog";
 pub const IE_BEHAVIOUR_WHEN_UNLICENSED: &str = "OfxImageEffectPropBehaviourWhenUnlicensed";
 pub const IE_COLOUR_MANAGEMENT_STYLE: &str = "OfxImageEffectPropColourManagementStyle";
 pub const IE_THUMBNAIL_RENDER: &str = "OfxImageEffectPropThumbnailRender";
