@@ -37,7 +37,7 @@ fn load(path: &std::path::Path) -> (Vec<Arc<dyn EffectPlugin>>, Vec<String>) {
     (effects, report.errors)
 }
 
-/// The helper's state folder, for the effect cache; none in the host-name test children.
+/// The helper's state folder, for the effect cache; none in the `--describe` children.
 fn state_dir() -> Option<PathBuf> {
     std::env::var_os("EFFECTCRAFT_HELPER_STATE_DIR").filter(|_| std::env::var_os(PROBE_CHILD).is_none()).map(PathBuf::from)
 }
@@ -47,7 +47,7 @@ fn state_dir() -> Option<PathBuf> {
 enum Open {
     /// Not now: counted as left for later.
     No,
-    /// In this process (`--list`, `--describe`, the 0.26 build).
+    /// In this process (`--list`, `--describe`).
     Here,
     /// Described by child processes side by side: the helper never keeps it open, and a crash
     /// costs only the child. `low`: below-normal priority (the work after start-up).
@@ -193,7 +193,7 @@ impl Provider for Ofx {
         if left > 0 {
             log::info!("{left} plug-in(s) not in the cache yet: they open after start");
         }
-        // Not in `--list`: the host-name test children count what it lists.
+        // Not in `--list`.
         if self.serving {
             all.push(Arc::new(search::Search::new()));
         }

@@ -1,4 +1,3 @@
 target/
 test-plugin/target/
 dist/
-/target-compat
