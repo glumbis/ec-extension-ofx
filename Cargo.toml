@@ -21,10 +21,10 @@ rust-version = "1.95"
 [workspace.dependencies]
 # EffectCraft crates (the external helper interface). Switch to storytold/effectcraft once it is
 # merged upstream.
-effectcraft-effects = { git = "https://github.com/khuxx/effectcraft", rev = "ad8ee4b1acb99f3dd253356f5edef6159f88f65b" }
-effectcraft-keyframe = { git = "https://github.com/khuxx/effectcraft", rev = "ad8ee4b1acb99f3dd253356f5edef6159f88f65b" }
-effectcraft-project = { git = "https://github.com/khuxx/effectcraft", rev = "ad8ee4b1acb99f3dd253356f5edef6159f88f65b" }
-effectcraft-helper-host = { git = "https://github.com/khuxx/effectcraft", rev = "ad8ee4b1acb99f3dd253356f5edef6159f88f65b" }
+effectcraft-effects = { git = "https://github.com/khuxx/effectcraft", rev = "d1eb7b6176f988f449fedc441260149f5dd650a8" }
+effectcraft-keyframe = { git = "https://github.com/khuxx/effectcraft", rev = "d1eb7b6176f988f449fedc441260149f5dd650a8" }
+effectcraft-project = { git = "https://github.com/khuxx/effectcraft", rev = "d1eb7b6176f988f449fedc441260149f5dd650a8" }
+effectcraft-helper-host = { git = "https://github.com/khuxx/effectcraft", rev = "d1eb7b6176f988f449fedc441260149f5dd650a8" }
 effectcraft-ofx = { path = "ofx-host" }
 log = "0.4"
 serde_json = { version = "1", features = ["float_roundtrip"] }
